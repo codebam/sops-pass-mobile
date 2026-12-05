@@ -85,11 +85,28 @@ describe('post-quantum age (ML-KEM-768 + X25519)', () => {
     }
   });
 
-  it('passes on-device self-test for a PQ identity', async () => {
+  it('passes on-device self-test for a PQ identity even when Response stringifies ReadableStream (React Native)', async () => {
     const kp = await generateAgeKeyPair();
-    const res = await deviceKeySelfTest(kp.identity);
-    expect(res.ok).toBe(true);
-    expect(res.derivedRecipient).toBe(kp.recipient);
-    expect(res.message).toContain('PASS');
+    const OrigResponse = globalThis.Response;
+    // Simulate React Native's fetch polyfill where new Response(ReadableStream).arrayBuffer()
+    // returns UTF-8 bytes of "[object ReadableStream]".
+    globalThis.Response = class BrokenResponse {
+      private body: unknown;
+      constructor(body: unknown) {
+        this.body = body;
+      }
+      async arrayBuffer() {
+        const s = String(this.body);
+        return new TextEncoder().encode(s).buffer;
+      }
+    } as unknown as typeof Response;
+    try {
+      const res = await deviceKeySelfTest(kp.identity);
+      expect(res.ok).toBe(true);
+      expect(res.derivedRecipient).toBe(kp.recipient);
+      expect(res.message).toContain('PASS');
+    } finally {
+      globalThis.Response = OrigResponse;
+    }
   });
 });

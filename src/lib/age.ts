@@ -21,7 +21,7 @@ import { expand, extract, hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { randomBytes } from '@noble/hashes/utils.js';
-import type { Decrypter, Identity, Recipient, Stanza } from 'age-encryption';
+import type { Decrypter, Encrypter, Identity, Recipient, Stanza } from 'age-encryption';
 import { utf8Encode } from './utf8';
 
 export interface AgeKeyPair {
@@ -309,4 +309,13 @@ export async function decryptToBytes(d: Decrypter, blob: Uint8Array): Promise<Ui
   const maybeStream = out as ReadableStream<Uint8Array> | null;
   if (maybeStream && typeof maybeStream.getReader === 'function') return await drainToBytes(maybeStream);
   throw new Error('age decrypt returned an unsupported result on this runtime');
+}
+
+/** Encrypt without relying on `new Response(stream)` for the read-out (see above). */
+export async function encryptToBytes(e: Encrypter, plain: Uint8Array): Promise<Uint8Array> {
+  const out = (await e.encrypt(bytesToStream(plain))) as unknown;
+  if (out instanceof Uint8Array) return out;
+  const maybeStream = out as ReadableStream<Uint8Array> | null;
+  if (maybeStream && typeof maybeStream.getReader === 'function') return await drainToBytes(maybeStream);
+  throw new Error('age encrypt returned an unsupported result on this runtime');
 }

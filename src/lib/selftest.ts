@@ -9,7 +9,7 @@
  *   X25519 challenge file addressed to `SELF_TEST_RECIPIENT`.
  */
 import * as age from 'age-encryption';
-import { decryptToBytes, isPqIdentity, makeAgeIdentity, makeAgeRecipient, recipientForIdentity } from './age';
+import { decryptToBytes, encryptToBytes, isPqIdentity, makeAgeIdentity, makeAgeRecipient, recipientForIdentity } from './age';
 import { utf8Decode, utf8Encode } from './utf8';
 
 export const SELF_TEST_RECIPIENT = 'age189wm4hu8m82mmantwfnxpj3p4687e6q49aqg2yvzr3v3p7v0zgrsg0t4rx';
@@ -40,7 +40,7 @@ export async function deviceKeySelfTest(identity: string): Promise<SelfTestResul
     try {
       const enc = new age.Encrypter();
       enc.addRecipient(makeAgeRecipient(derivedRecipient));
-      const armored = age.armor.encode(await enc.encrypt(utf8Encode(PLAINTEXT)));
+      const armored = age.armor.encode(await encryptToBytes(enc, utf8Encode(PLAINTEXT)));
       const blob = age.armor.decode(armored);
       const d = new age.Decrypter();
       d.addIdentity(makeAgeIdentity(identity));
