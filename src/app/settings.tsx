@@ -17,6 +17,10 @@ export default function SettingsScreen() {
   const [tokenInput, setTokenInput] = useState(app.token);
   const [showToken, setShowToken] = useState(false);
   const [showIdentity, setShowIdentity] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [importInput, setImportInput] = useState('');
+  const [migrateBusy, setMigrateBusy] = useState(false);
+  const [migrateNote, setMigrateNote] = useState<string | null>(null);
   const [selfTest, setSelfTest] = useState<SelfTestResult | null>(null);
   const [selfTestBusy, setSelfTestBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -38,6 +42,50 @@ export default function SettingsScreen() {
     await app.updateToken(tokenInput.trim());
     await app.refresh();
     setNote('Saved.');
+  };
+
+  const confirmMigratePq = () => {
+    Alert.alert(
+      app.isPostQuantum ? 'Rotate post-quantum key?' : 'Upgrade to post-quantum key?',
+      'Generates a new hybrid ML-KEM-768 + X25519 (age1pq1…) key on this device without wiping your GitHub token or settings. Your previous key is kept as a temporary fallback so the vault stays readable until you add the new public key to .sops.yaml and sync.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: app.isPostQuantum ? 'Rotate key' : 'Upgrade to PQ',
+          onPress: () => {
+            void (async () => {
+              setMigrateBusy(true);
+              setMigrateNote(null);
+              setSelfTest(null);
+              try {
+                await app.migrateToPqKey();
+                setMigrateNote('Post-quantum key generated. Copy the new age1pq1… public key below, add it to .sops.yaml, run sops updatekeys, and tap Sync now.');
+              } catch (e) {
+                setMigrateNote(`Migration failed: ${e instanceof Error ? e.message : String(e)}`);
+              } finally {
+                setMigrateBusy(false);
+              }
+            })();
+          },
+        },
+      ],
+    );
+  };
+
+  const doReplaceKey = async () => {
+    setMigrateBusy(true);
+    setMigrateNote(null);
+    setSelfTest(null);
+    try {
+      await app.replaceKey(importInput);
+      setImportInput('');
+      setShowImport(false);
+      setMigrateNote('Key replaced. Previous key kept as temporary fallback until next sync.');
+    } catch (e) {
+      setMigrateNote(`Invalid age identity: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setMigrateBusy(false);
+    }
   };
 
   const confirmReset = () => {
@@ -133,12 +181,19 @@ export default function SettingsScreen() {
         </Card>
 
         <Card>
-          <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>Device key</Text>
+          <View style={styles.keyHeaderRow}>
+            <Text style={{ ...typography.body, fontWeight: '600' }}>Device key</Text>
+            {app.identity ? (
+              <Text style={{ fontSize: 12, fontWeight: '600', color: app.isPostQuantum ? colors.accent : colors.warn }}>
+                {app.isPostQuantum ? 'PQ ML-KEM-768 + X25519' : 'Classical X25519'}
+              </Text>
+            ) : null}
+          </View>
           {app.recipient ? (
             <>
               <Text style={typography.label}>public key (age recipient)</Text>
               <View style={styles.monoBox}>
-                <Mono numberOfLines={3}>{app.recipient}</Mono>
+                <Mono numberOfLines={4}>{app.recipient}</Mono>
               </View>
               <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.md, flexWrap: 'wrap' }}>
                 <CopyButton value={app.recipient} label="Copy public key" small />
@@ -153,6 +208,67 @@ export default function SettingsScreen() {
           ) : (
             <Note>No key on this device yet.</Note>
           )}
+
+          {app.identity ? (
+            <View style={{ marginTop: space.md, gap: space.sm }}>
+              <View style={{ flexDirection: 'row', gap: space.sm, flexWrap: 'wrap' }}>
+                <Button
+                  title={app.isPostQuantum ? 'Rotate PQ key' : 'Upgrade to Post-Quantum Key'}
+                  kind={app.isPostQuantum ? 'secondary' : 'primary'}
+                  small
+                  loading={migrateBusy}
+                  onPress={confirmMigratePq}
+                />
+                <Button
+                  title={showImport ? 'Cancel import' : 'Import / replace key'}
+                  kind="ghost"
+                  small
+                  onPress={() => setShowImport((s) => !s)}
+                />
+              </View>
+              {migrateNote ? (
+                <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.accent }}>{migrateNote}</Text>
+              ) : null}
+              {showImport ? (
+                <View style={{ marginTop: space.xs }}>
+                  <Field
+                    label="new age identity (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…)"
+                    placeholder="AGE-SECRET-KEY-PQ-1…"
+                    value={importInput}
+                    onChangeText={setImportInput}
+                    multiline
+                    numberOfLines={2}
+                  />
+                  <Button
+                    title="Replace key (keep settings)"
+                    kind="secondary"
+                    small
+                    loading={migrateBusy}
+                    disabled={!importInput.trim()}
+                    onPress={() => void doReplaceKey()}
+                  />
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {app.fallbackIdentity ? (
+            <View style={{ marginTop: space.md }}>
+              <Note tone="warn">
+                Previous key ({app.fallbackRecipient ? `${app.fallbackRecipient.slice(0, 18)}…` : 'legacy'}) is kept as
+                a temporary fallback so the vault stays readable until you enroll the new key in .sops.yaml and sync. It
+                clears automatically once the new key decrypts the vault.
+              </Note>
+              <Button
+                title="Remove fallback key now"
+                kind="ghost"
+                small
+                style={{ marginTop: space.xs, alignSelf: 'flex-start' }}
+                onPress={() => void app.clearFallbackKey()}
+              />
+            </View>
+          ) : null}
+
           {showIdentity && app.identity ? (
             <View style={{ marginTop: space.md }}>
               <Note tone="warn">
@@ -187,8 +303,7 @@ export default function SettingsScreen() {
                 </Text>
               ) : (
                 <Text style={{ ...typography.subtitle, marginTop: space.xs }}>
-                  Decrypts a bundled test file addressed to this device's key — verifies the whole key path on this
-                  device.
+                  Verifies the full on-device key derivation and age decryption path for this device's key.
                 </Text>
               )}
             </View>
@@ -201,9 +316,9 @@ export default function SettingsScreen() {
         <Card>
           <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>About</Text>
           <Note>
-            sops-pass mobile — decrypts a sops (age + AES-256-GCM) YAML password store entirely on-device. The age
-            private key is generated here and kept in Android Keystore-backed secure storage. No plaintext ever leaves
-            the device.
+            sops-pass mobile — decrypts a sops (age + AES-256-GCM) YAML password store entirely on-device using hybrid
+            post-quantum ML-KEM-768 + X25519 keys. The private key is generated here and kept in Android Keystore-backed
+            secure storage. No plaintext ever leaves the device.
           </Note>
         </Card>
       </ScrollView>
@@ -213,6 +328,7 @@ export default function SettingsScreen() {
 
 const styles = StyleSheet.create({
   bold: { fontWeight: '700', color: colors.text },
+  keyHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: space.sm },
   switchRow: { flexDirection: 'row', alignItems: 'center' },
   monoBox: {
     backgroundColor: colors.bgElevated,

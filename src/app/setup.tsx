@@ -61,9 +61,9 @@ export default function SetupScreen() {
         <Card>
           <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>On-device key</Text>
           <Note>
-            sops-pass will generate an age key pair right here on the phone. The private half never leaves the device;
-            the public half (below) is added to your nixos repo's <Text style={styles.bold}>.sops.yaml</Text> so the
-            password store gets encrypted to this device as well.
+            sops-pass will generate a post-quantum hybrid age key pair (ML-KEM-768 + X25519) right here on the phone.
+            The private half never leaves the device; the public half (below) is added to your nixos repo's{' '}
+            <Text style={styles.bold}>.sops.yaml</Text> so the password store gets encrypted to this device as well.
           </Note>
           {!recipient ? (
             <Button title="Generate key on this device" onPress={() => void doGenerate()} loading={busy} style={{ marginTop: space.lg }} />
@@ -110,7 +110,7 @@ export default function SetupScreen() {
               <>
                 <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>Import an age identity</Text>
                 <Field
-                  placeholder="AGE-SECRET-KEY-1…"
+                  placeholder="AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…"
                   value={importValue}
                   onChangeText={setImportValue}
                   multiline

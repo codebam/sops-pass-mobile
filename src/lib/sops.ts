@@ -66,6 +66,8 @@ export interface DecryptedSops {
   metadata: SopsMetadata;
   /** Present when the file stored a MAC and it verified (always, unless absent). */
   macVerified: boolean;
+  /** Which recipient string unwrapped the data key (primary vs fallback during key migration). */
+  usedRecipient?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,34 +288,47 @@ function stanzasFromMetadata(meta: SopsMetadata): SopsAgeStanza[] {
   return [];
 }
 
-/** Unwrap the 32-byte sops data key from the metadata's age stanzas using `identity`. */
-export async function unwrapDataKey(meta: SopsMetadata, identity: string): Promise<Uint8Array> {
+/** Unwrap the 32-byte sops data key from the metadata's age stanzas using one or more identities. */
+export async function unwrapDataKey(
+  meta: SopsMetadata,
+  identities: string | string[],
+): Promise<{ dataKey: Uint8Array; usedRecipient: string }> {
   const stanzas = stanzasFromMetadata(meta);
   if (stanzas.length === 0) {
     throw new SopsFormatError('no age recipients found in sops metadata (pgp/kms-only files are not supported)');
   }
-  const recipient = await recipientForIdentity(identity);
-  // Try our own stanza first (matching recipient), then any other (covers stanza order oddities).
-  const ordered = [...stanzas].sort((a, b) => Number(b.recipient === recipient) - Number(a.recipient === recipient));
+  const idList = (Array.isArray(identities) ? identities : [identities]).filter((s) => s.trim().length > 0);
+  if (idList.length === 0) {
+    throw new SopsFormatError('no age identity provided');
+  }
+  const recipients = await Promise.all(idList.map((id) => recipientForIdentity(id)));
   let lastErr: unknown = null;
-  for (const st of ordered) {
-    if (typeof st.enc !== 'string' || st.enc.length === 0) continue;
-    try {
-      const d = new age.Decrypter();
-      d.addIdentity(makeAgeIdentity(identity));
-      const blob = age.armor.decode(st.enc);
-      const key = await decryptToBytes(d, blob);
-      if (key.length !== 32) {
-        throw new SopsFormatError(`unexpected data key length ${key.length} (expected 32)`);
+
+  for (let i = 0; i < idList.length; i++) {
+    const id = idList[i];
+    const rec = recipients[i];
+    // Try our own stanza first (matching recipient), then any other (covers stanza order oddities).
+    const ordered = [...stanzas].sort((a, b) => Number(b.recipient === rec) - Number(a.recipient === rec));
+    for (const st of ordered) {
+      if (typeof st.enc !== 'string' || st.enc.length === 0) continue;
+      try {
+        const d = new age.Decrypter();
+        d.addIdentity(makeAgeIdentity(id));
+        const blob = age.armor.decode(st.enc);
+        const key = await decryptToBytes(d, blob);
+        if (key.length !== 32) {
+          throw new SopsFormatError(`unexpected data key length ${key.length} (expected 32)`);
+        }
+        return { dataKey: key, usedRecipient: rec };
+      } catch (e) {
+        lastErr = e;
       }
-      return key;
-    } catch (e) {
-      lastErr = e;
     }
   }
+
   const fileRecipients = stanzas.map((s) => s.recipient).filter((r): r is string => typeof r === 'string' && r.length > 0);
   throw new NoMatchingIdentityError(
-    `this device's recipient is ${recipient}. This file's recipients are: ${fileRecipients.join(', ')}. ` +
+    `this device's recipient is ${recipients[0]}. This file's recipients are: ${fileRecipients.join(', ')}. ` +
       `If the device key was re-generated, add the current recipient (Settings → Device key) to .sops.yaml ` +
       `and run \`sops updatekeys\`; (last error: ${lastErr instanceof Error ? lastErr.message : String(lastErr)})`,
   );
@@ -324,10 +339,13 @@ export async function unwrapDataKey(meta: SopsMetadata, identity: string): Promi
 // ---------------------------------------------------------------------------
 
 /**
- * Decrypt a sops YAML document (the whole encrypted file contents) with an age identity string.
+ * Decrypt a sops YAML document (the whole encrypted file contents) with one or more age identity strings.
  * Verifies the sops MAC; throws SopsIntegrityError on mismatch.
  */
-export async function decryptSopsYaml(encryptedText: string, identity: string): Promise<DecryptedSops> {
+export async function decryptSopsYaml(
+  encryptedText: string,
+  identities: string | string[],
+): Promise<DecryptedSops> {
   const doc = parseYaml(encryptedText, { mapAsMap: true });
   if (!(doc instanceof Map)) throw new SopsFormatError('expected a YAML mapping at the document root');
   const rawMeta = doc.get('sops');
@@ -335,8 +353,11 @@ export async function decryptSopsYaml(encryptedText: string, identity: string): 
   const metadata = toPlain(rawMeta) as SopsMetadata;
 
   let dataKey: Uint8Array;
+  let usedRecipient: string;
   try {
-    dataKey = await unwrapDataKey(metadata, identity);
+    const unwrapped = await unwrapDataKey(metadata, identities);
+    dataKey = unwrapped.dataKey;
+    usedRecipient = unwrapped.usedRecipient;
   } catch (e) {
     if (e instanceof NoMatchingIdentityError) {
       const fp = bytesToHex(sha256(utf8Encode(encryptedText))).slice(0, 32);
@@ -378,5 +399,5 @@ export async function decryptSopsYaml(encryptedText: string, identity: string): 
     macVerified = true;
   }
 
-  return { data: toPlain(decrypted) as Record<string, unknown>, metadata, macVerified };
+  return { data: toPlain(decrypted) as Record<string, unknown>, metadata, macVerified, usedRecipient };
 }

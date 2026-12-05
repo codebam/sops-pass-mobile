@@ -11,6 +11,7 @@ import { File, Paths } from 'expo-file-system';
 import type { SyncConfig } from './types';
 
 const K_IDENTITY = 'sopspass.identity';
+const K_FALLBACK_IDENTITY = 'sopspass.fallbackIdentity';
 const K_TOKEN = 'sopspass.githubToken';
 const K_SETTINGS = 'sopspass.settings';
 
@@ -61,6 +62,15 @@ export async function loadIdentity(): Promise<string | null> {
 }
 export async function saveIdentity(identity: string): Promise<void> {
   await sSet(K_IDENTITY, identity);
+}
+export async function loadFallbackIdentity(): Promise<string | null> {
+  return sGet(K_FALLBACK_IDENTITY);
+}
+export async function saveFallbackIdentity(identity: string): Promise<void> {
+  await sSet(K_FALLBACK_IDENTITY, identity);
+}
+export async function clearFallbackIdentity(): Promise<void> {
+  await sDel(K_FALLBACK_IDENTITY);
 }
 export async function loadToken(): Promise<string> {
   return (await sGet(K_TOKEN)) ?? '';
@@ -124,6 +134,7 @@ export function clearCachedVault(): void {
 /** Forget everything: identity, token, settings, cached vault. */
 export async function wipeAll(): Promise<void> {
   await sDel(K_IDENTITY);
+  await sDel(K_FALLBACK_IDENTITY);
   await sDel(K_TOKEN);
   await sDel(K_SETTINGS);
   clearCachedVault();

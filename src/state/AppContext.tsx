@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import * as LocalAuthentication from 'expo-local-authentication';
-import { generateAgeKeyPair, recipientForIdentity, type AgeKeyPair } from '../lib/age';
+import { generateAgeKeyPair, isPqIdentity, recipientForIdentity, type AgeKeyPair } from '../lib/age';
 import { decryptSopsYaml } from '../lib/sops';
 import { fetchVaultFromGitHub } from '../lib/github';
 import { flattenVault, type Vault, type SyncConfig } from '../lib/types';
@@ -14,6 +14,9 @@ interface AppApi {
   ready: boolean;
   identity: string | null;
   recipient: string | null;
+  isPostQuantum: boolean;
+  fallbackIdentity: string | null;
+  fallbackRecipient: string | null;
   settings: PersistedSettings;
   token: string;
   vault: Vault | null;
@@ -23,6 +26,9 @@ interface AppApi {
 
   generateKey(): Promise<AgeKeyPair>;
   importKey(identity: string): Promise<string>;
+  migrateToPqKey(): Promise<AgeKeyPair>;
+  replaceKey(identity: string): Promise<string>;
+  clearFallbackKey(): Promise<void>;
   resetKey(): Promise<void>;
   updateSettings(patch: Partial<PersistedSettings>): Promise<void>;
   updateSyncConfig(sync: Partial<SyncConfig>): Promise<void>;
@@ -45,6 +51,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [identity, setIdentity] = useState<string | null>(null);
   const [recipient, setRecipient] = useState<string | null>(null);
+  const [fallbackIdentity, setFallbackIdentity] = useState<string | null>(null);
+  const [fallbackRecipient, setFallbackRecipient] = useState<string | null>(null);
   const [settings, setSettings] = useState<PersistedSettings>(store.DEFAULT_SETTINGS);
   const [token, setToken] = useState('');
   const [vault, setVault] = useState<Vault | null>(null);
@@ -56,18 +64,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   settingsRef.current = settings;
   const tokenRef = useRef(token);
   tokenRef.current = token;
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
+  const recipientRef = useRef(recipient);
+  recipientRef.current = recipient;
+  const fallbackIdentityRef = useRef(fallbackIdentity);
+  fallbackIdentityRef.current = fallbackIdentity;
   const syncingRef = useRef(false);
 
   // --- boot -----------------------------------------------------------------
   useEffect(() => {
     (async () => {
-      const [id, tok, s] = await Promise.all([store.loadIdentity(), store.loadToken(), store.loadSettings()]);
+      const [id, fbId, tok, s] = await Promise.all([
+        store.loadIdentity(),
+        store.loadFallbackIdentity(),
+        store.loadToken(),
+        store.loadSettings(),
+      ]);
       setIdentity(id);
+      setFallbackIdentity(fbId);
       setToken(tok);
       setSettings(s);
-      if (id) {
+      if (fbId) {
         try {
-          setRecipient(await recipientForIdentity(id));
+          setFallbackRecipient(await recipientForIdentity(fbId));
+        } catch {
+          setFallbackRecipient(null);
+        }
+      }
+      if (id) {
+        let primaryRec: string | null = null;
+        try {
+          primaryRec = await recipientForIdentity(id);
+          setRecipient(primaryRec);
         } catch {
           setRecipient(null);
         }
@@ -76,7 +105,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const cached = store.readCachedVault();
         if (cached) {
           try {
-            const dec = await decryptSopsYaml(cached, id);
+            const ids = fbId ? [id, fbId] : [id];
+            const dec = await decryptSopsYaml(cached, ids);
             setVault({
               entries: flattenVault(dec.data),
               lastModified: typeof dec.metadata.lastmodified === 'string' ? dec.metadata.lastmodified : undefined,
@@ -85,6 +115,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               syncedAt: Date.now(),
               fromCache: true,
             });
+            if (fbId && primaryRec && dec.usedRecipient === primaryRec) {
+              await store.clearFallbackIdentity();
+              setFallbackIdentity(null);
+              setFallbackRecipient(null);
+            }
           } catch {
             /* corrupt/rotated cache — a network refresh will fix it */
           }
@@ -120,10 +155,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return rec;
   }, []);
 
+  /**
+   * Generate a fresh post-quantum ML-KEM-768+X25519 key without wiping app data.
+   * Keeps the previous identity as a fallback so the vault stays readable until
+   * the new `age1pq1...` recipient is added to `.sops.yaml` and synced.
+   */
+  const migrateToPqKey = useCallback(async (): Promise<AgeKeyPair> => {
+    const prevId = identityRef.current;
+    const prevRec = recipientRef.current;
+    const kp = await generateAgeKeyPair();
+    if (prevId) {
+      await store.saveFallbackIdentity(prevId);
+      setFallbackIdentity(prevId);
+      setFallbackRecipient(prevRec ?? (await recipientForIdentity(prevId).catch(() => null)));
+    }
+    await store.saveIdentity(kp.identity);
+    setIdentity(kp.identity);
+    setRecipient(kp.recipient);
+    return kp;
+  }, []);
+
+  /**
+   * Replace the active key with an imported identity without wiping token/settings.
+   * Preserves the previous identity as a fallback until the new key decrypts the vault.
+   */
+  const replaceKey = useCallback(async (raw: string): Promise<string> => {
+    const trimmed = raw.trim();
+    const rec = await recipientForIdentity(trimmed); // throws when malformed
+    const prevId = identityRef.current;
+    const prevRec = recipientRef.current;
+    if (prevId && prevId !== trimmed) {
+      await store.saveFallbackIdentity(prevId);
+      setFallbackIdentity(prevId);
+      setFallbackRecipient(prevRec ?? (await recipientForIdentity(prevId).catch(() => null)));
+    }
+    await store.saveIdentity(trimmed);
+    setIdentity(trimmed);
+    setRecipient(rec);
+    return rec;
+  }, []);
+
+  const clearFallbackKey = useCallback(async () => {
+    await store.clearFallbackIdentity();
+    setFallbackIdentity(null);
+    setFallbackRecipient(null);
+  }, []);
+
   const resetKey = useCallback(async () => {
     await store.wipeAll();
     setIdentity(null);
     setRecipient(null);
+    setFallbackIdentity(null);
+    setFallbackRecipient(null);
     setVault(null);
     setSyncError(null);
     setToken('');
@@ -148,14 +231,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refresh = useCallback(async () => {
-    const id = identity;
+    const id = identityRef.current;
     if (!id || syncingRef.current) return;
     syncingRef.current = true;
     setSyncing(true);
     setSyncError(null);
     try {
       const { text, sha } = await fetchVaultFromGitHub(settingsRef.current.sync, tokenRef.current);
-      const dec = await decryptSopsYaml(text, id);
+      const fbId = fallbackIdentityRef.current;
+      const ids = fbId ? [id, fbId] : [id];
+      const dec = await decryptSopsYaml(text, ids);
       setVault({
         entries: flattenVault(dec.data),
         lastModified: typeof dec.metadata.lastmodified === 'string' ? dec.metadata.lastmodified : undefined,
@@ -165,13 +250,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         fromCache: false,
       });
       store.writeCachedVault(text);
+      // Once the primary key decrypts the synced vault, automatically retire the fallback key.
+      if (fbId && recipientRef.current && dec.usedRecipient === recipientRef.current) {
+        await store.clearFallbackIdentity();
+        setFallbackIdentity(null);
+        setFallbackRecipient(null);
+      }
     } catch (e) {
       setSyncError(e instanceof Error ? e.message : String(e));
     } finally {
       syncingRef.current = false;
       setSyncing(false);
     }
-  }, [identity]);
+  }, []);
 
   const unlock = useCallback(async (): Promise<boolean> => {
     try {
@@ -199,6 +290,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await store.wipeAll();
     setIdentity(null);
     setRecipient(null);
+    setFallbackIdentity(null);
+    setFallbackRecipient(null);
     setVault(null);
     setToken('');
     setSettings(store.DEFAULT_SETTINGS);
@@ -206,11 +299,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setLocked(false);
   }, []);
 
+  const isPostQuantum = identity ? isPqIdentity(identity) : false;
+
   const api = useMemo<AppApi>(
     () => ({
       ready,
       identity,
       recipient,
+      isPostQuantum,
+      fallbackIdentity,
+      fallbackRecipient,
       settings,
       token,
       vault,
@@ -219,6 +317,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       locked,
       generateKey,
       importKey,
+      migrateToPqKey,
+      replaceKey,
+      clearFallbackKey,
       resetKey,
       updateSettings,
       updateSyncConfig,
@@ -232,6 +333,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ready,
       identity,
       recipient,
+      isPostQuantum,
+      fallbackIdentity,
+      fallbackRecipient,
       settings,
       token,
       vault,
@@ -240,6 +344,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       locked,
       generateKey,
       importKey,
+      migrateToPqKey,
+      replaceKey,
+      clearFallbackKey,
       resetKey,
       updateSettings,
       updateSyncConfig,
