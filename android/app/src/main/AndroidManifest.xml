@@ -30,5 +30,12 @@
         <data android:scheme="sopspass"/>
       </intent-filter>
     </activity>
+    <activity android:name=".autofill.AutofillActivity" android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|assetsPaths" android:launchMode="standard" android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize" android:theme="@style/AppTheme" android:exported="false"/>
+    <service android:name=".autofill.SopsPassAutofillService" android:label="@string/app_name" android:permission="android.permission.BIND_AUTOFILL_SERVICE" android:exported="true">
+      <intent-filter>
+        <action android:name="android.service.autofill.AutofillService"/>
+      </intent-filter>
+      <meta-data android:name="android.autofill" android:resource="@xml/autofill_service_config"/>
+    </service>
   </application>
 </manifest>

@@ -1,9 +1,10 @@
-import { useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
-import { Alert, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Alert, AppState, Platform, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { useApp } from '../state/AppContext';
+import { isAutofillServiceEnabled, openAutofillSettings } from '../lib/autofillBridge';
 import { deviceKeySelfTest, type SelfTestResult } from '../lib/selftest';
-import { Button, Card, CopyButton, Field, Header, Mono, Note, Screen } from '../ui/kit';
+import { Badge, Button, Card, CopyButton, Field, Header, Mono, Note, Screen } from '../ui/kit';
 import { colors, space, type as typography } from '../ui/theme';
 
 export default function SettingsScreen() {
@@ -24,6 +25,36 @@ export default function SettingsScreen() {
   const [selfTest, setSelfTest] = useState<SelfTestResult | null>(null);
   const [selfTestBusy, setSelfTestBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [autofillEnabled, setAutofillEnabled] = useState<boolean | null>(null);
+  const [autofillError, setAutofillError] = useState<string | null>(null);
+
+  const refreshAutofillStatus = useCallback(() => {
+    if (Platform.OS !== 'android') return;
+    void isAutofillServiceEnabled().then((enabled) => setAutofillEnabled(enabled));
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshAutofillStatus();
+    }, [refreshAutofillStatus]),
+  );
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refreshAutofillStatus();
+    });
+    return () => sub.remove();
+  }, [refreshAutofillStatus]);
+
+  const handleOpenAutofillSettings = async () => {
+    setAutofillError(null);
+    try {
+      await openAutofillSettings();
+    } catch (e) {
+      setAutofillError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   useEffect(() => {
     setOwner(app.settings.sync.owner);
@@ -179,6 +210,33 @@ export default function SettingsScreen() {
             />
           </View>
         </Card>
+
+        {Platform.OS === 'android' ? (
+          <Card>
+            <View style={styles.keyHeaderRow}>
+              <Text style={{ ...typography.body, fontWeight: '600' }}>Android Autofill</Text>
+              <Badge
+                text={autofillEnabled ? 'Active' : autofillEnabled === false ? 'Not enabled' : 'Checking…'}
+                tone={autofillEnabled ? 'ok' : 'dim'}
+              />
+            </View>
+            <Note>
+              Autofill usernames, passwords, and TOTP codes in Android browsers and apps directly from your encrypted
+              vault. Plaintext credentials are never written to disk.
+            </Note>
+            <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.md, flexWrap: 'wrap' }}>
+              <Button
+                title={autofillEnabled ? 'Autofill settings' : 'Enable Android Autofill'}
+                kind={autofillEnabled ? 'secondary' : 'primary'}
+                small
+                onPress={() => void handleOpenAutofillSettings()}
+              />
+            </View>
+            {autofillError ? (
+              <Text style={{ color: colors.danger, fontSize: 12.5, marginTop: space.sm }}>{autofillError}</Text>
+            ) : null}
+          </Card>
+        ) : null}
 
         <Card>
           <View style={styles.keyHeaderRow}>
