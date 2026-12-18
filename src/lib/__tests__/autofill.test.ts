@@ -41,6 +41,14 @@ describe('autofill domain & package helpers', () => {
       domains: ['wikipedia.org'],
       tokens: ['wikipedia'],
     });
+    expect(parseAppPackage('com.td')).toEqual({
+      domains: ['td.com'],
+      tokens: [],
+    });
+    expect(parseAppPackage('com.td.android')).toEqual({
+      domains: ['td.com'],
+      tokens: [],
+    });
   });
 });
 
@@ -243,5 +251,52 @@ describe('rankAutofillEntries', () => {
     const ranked = rankAutofillEntries(vault, { webDomain: 'github.com' }, 'riseup');
     expect(ranked).toHaveLength(1);
     expect(ranked[0].credential.path).toBe('mail/wordpress.com/codebam@riseup.net');
+  });
+
+  it('matches com.td, com.td.android, and easyweb.td.com against td.com and td.com/user entries', () => {
+    const tdVault: VaultEntry[] = [
+      { path: 'unrelated/notes', value: 'note-pw' },
+      { path: 'github.com/codebam', value: 'gh-pw' },
+      { path: 'td.com', value: 'td-apex-pw\nusername: 4724000012345678' },
+      { path: 'td.com/user', value: 'td-user-pw' },
+      { path: 'easyweb.td.com/alice', value: 'td-easyweb-pw' },
+    ];
+
+    const nativeTd = rankAutofillEntries(tdVault, { webDomain: null, appPackage: 'com.td' });
+    expect(nativeTd.slice(0, 3).map((r) => r.credential.path)).toEqual([
+      'td.com',
+      'td.com/user',
+      'easyweb.td.com/alice',
+    ]);
+    expect(nativeTd[0].matchKind).toBe('app-package');
+    expect(nativeTd[1].matchKind).toBe('app-package');
+    expect(nativeTd[2].matchKind).toBe('app-package');
+    expect(nativeTd[3].score).toBe(0);
+
+    const nativeTdAndroid = rankAutofillEntries(tdVault, {
+      webDomain: null,
+      appPackage: 'com.td.android',
+    });
+    expect(nativeTdAndroid.slice(0, 3).map((r) => r.credential.path)).toEqual([
+      'td.com',
+      'td.com/user',
+      'easyweb.td.com/alice',
+    ]);
+    expect(nativeTdAndroid[0].matchKind).toBe('app-package');
+    expect(nativeTdAndroid[1].matchKind).toBe('app-package');
+
+    const vanadiumEasyweb = rankAutofillEntries(tdVault, {
+      webDomain: 'easyweb.td.com',
+      appPackage: 'app.vanadium.browser',
+    });
+    expect(vanadiumEasyweb.slice(0, 3).map((r) => r.credential.path)).toEqual([
+      'easyweb.td.com/alice',
+      'td.com',
+      'td.com/user',
+    ]);
+    expect(vanadiumEasyweb[0].matchKind).toBe('exact-domain');
+    expect(vanadiumEasyweb[1].matchKind).toBe('exact-domain');
+    expect(vanadiumEasyweb[2].matchKind).toBe('exact-domain');
+    expect(vanadiumEasyweb[3].score).toBe(0);
   });
 });

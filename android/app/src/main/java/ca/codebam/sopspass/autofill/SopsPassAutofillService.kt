@@ -8,10 +8,13 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
+import android.service.autofill.Dataset
+import android.service.autofill.Field
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
 import android.service.autofill.InlinePresentation
+import android.service.autofill.Presentations
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
 import android.widget.RemoteViews
@@ -40,7 +43,12 @@ class SopsPassAutofillService : AutofillService() {
       return
     }
 
-    val parsed = AssistStructureParser.parse(structure, packageName)
+    val isManualRequest = (request.flags and FillRequest.FLAG_MANUAL_REQUEST) != 0
+    val parsed = AssistStructureParser.parse(
+      structure = structure,
+      selfPackage = packageName,
+      isManualRequest = isManualRequest,
+    )
     if (parsed == null || !parsed.isFillable) {
       callback.onSuccess(null)
       return
@@ -84,21 +92,44 @@ class SopsPassAutofillService : AutofillService() {
       null
     }
 
-    @Suppress("DEPRECATION")
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && inlinePresentation != null) {
-      responseBuilder.setAuthentication(
-        fillableIds,
-        authPendingIntent.intentSender,
-        presentation,
-        inlinePresentation,
-      )
+    // Use dataset-level authentication so AutofillActivity's returned Dataset in
+    // EXTRA_AUTHENTICATION_RESULT is accepted and applied by the Android Autofill framework.
+    val datasetBuilder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val presentations = Presentations.Builder()
+        .setMenuPresentation(presentation)
+        .apply {
+          if (inlinePresentation != null) {
+            setInlinePresentation(inlinePresentation)
+          }
+        }
+        .build()
+      Dataset.Builder(presentations).apply {
+        for (id in fillableIds) {
+          setField(id, Field.Builder().build())
+        }
+      }
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      @Suppress("DEPRECATION")
+      Dataset.Builder(presentation).apply {
+        for (id in fillableIds) {
+          if (inlinePresentation != null) {
+            setValue(id, null, presentation, inlinePresentation)
+          } else {
+            setValue(id, null, presentation)
+          }
+        }
+      }
     } else {
-      responseBuilder.setAuthentication(
-        fillableIds,
-        authPendingIntent.intentSender,
-        presentation,
-      )
+      @Suppress("DEPRECATION")
+      Dataset.Builder(presentation).apply {
+        for (id in fillableIds) {
+          setValue(id, null, presentation)
+        }
+      }
     }
+
+    datasetBuilder.setAuthentication(authPendingIntent.intentSender)
+    responseBuilder.addDataset(datasetBuilder.build())
 
     callback.onSuccess(responseBuilder.build())
   }

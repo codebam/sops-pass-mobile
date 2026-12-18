@@ -5,6 +5,9 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.service.autofill.Dataset
+import android.service.autofill.Field
+import android.service.autofill.Presentations
+import android.util.Log
 import android.view.autofill.AutofillId
 import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
@@ -92,34 +95,73 @@ class AutofillActivity : ReactActivity() {
         setTextViewText(R.id.autofill_subtitle, subtitle)
       }
 
-      @Suppress("DEPRECATION")
-      val datasetBuilder = Dataset.Builder(presentation)
       var hasAnyValue = false
+      val dataset: Dataset? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val presentations = Presentations.Builder()
+          .setMenuPresentation(presentation)
+          .build()
+        val datasetBuilder = Dataset.Builder(presentations)
 
-      @Suppress("DEPRECATION")
-      if (req.usernameId != null && !username.isNullOrEmpty()) {
-        datasetBuilder.setValue(req.usernameId, AutofillValue.forText(username))
-        hasAnyValue = true
-      }
-      @Suppress("DEPRECATION")
-      if (req.passwordId != null && !password.isNullOrEmpty()) {
-        datasetBuilder.setValue(req.passwordId, AutofillValue.forText(password))
-        hasAnyValue = true
-      }
-      @Suppress("DEPRECATION")
-      if (req.otpId != null && !otp.isNullOrEmpty()) {
-        datasetBuilder.setValue(req.otpId, AutofillValue.forText(otp))
-        hasAnyValue = true
+        if (req.usernameId != null && !username.isNullOrEmpty()) {
+          datasetBuilder.setField(
+            req.usernameId,
+            Field.Builder().setValue(AutofillValue.forText(username)).build(),
+          )
+          hasAnyValue = true
+        }
+        if (req.passwordId != null && !password.isNullOrEmpty()) {
+          datasetBuilder.setField(
+            req.passwordId,
+            Field.Builder().setValue(AutofillValue.forText(password)).build(),
+          )
+          hasAnyValue = true
+        }
+        if (req.otpId != null && !otp.isNullOrEmpty()) {
+          datasetBuilder.setField(
+            req.otpId,
+            Field.Builder().setValue(AutofillValue.forText(otp)).build(),
+          )
+          hasAnyValue = true
+        }
+
+        if (hasAnyValue) datasetBuilder.build() else null
+      } else {
+        @Suppress("DEPRECATION")
+        val datasetBuilder = Dataset.Builder(presentation)
+
+        @Suppress("DEPRECATION")
+        if (req.usernameId != null && !username.isNullOrEmpty()) {
+          datasetBuilder.setValue(req.usernameId, AutofillValue.forText(username))
+          hasAnyValue = true
+        }
+        @Suppress("DEPRECATION")
+        if (req.passwordId != null && !password.isNullOrEmpty()) {
+          datasetBuilder.setValue(req.passwordId, AutofillValue.forText(password))
+          hasAnyValue = true
+        }
+        @Suppress("DEPRECATION")
+        if (req.otpId != null && !otp.isNullOrEmpty()) {
+          datasetBuilder.setValue(req.otpId, AutofillValue.forText(otp))
+          hasAnyValue = true
+        }
+
+        if (hasAnyValue) datasetBuilder.build() else null
       }
 
-      if (!hasAnyValue) {
+      if (dataset == null) {
+        Log.w(
+          TAG,
+          "Autofill completed with no matching non-empty values " +
+            "(hasUsernameId=${req.usernameId != null}, hasPasswordId=${req.passwordId != null}, " +
+            "hasOtpId=${req.otpId != null})",
+        )
         setResult(Activity.RESULT_CANCELED)
         finish()
         return@runOnUiThread
       }
 
       val replyIntent = Intent().apply {
-        putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, datasetBuilder.build())
+        putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
       }
       setResult(Activity.RESULT_OK, replyIntent)
       finish()
@@ -162,6 +204,7 @@ class AutofillActivity : ReactActivity() {
   )
 
   companion object {
+    private const val TAG = "AutofillActivity"
     const val EXTRA_WEB_DOMAIN = "ca.codebam.sopspass.autofill.WEB_DOMAIN"
     const val EXTRA_APP_PACKAGE = "ca.codebam.sopspass.autofill.APP_PACKAGE"
     const val EXTRA_USERNAME_ID = "ca.codebam.sopspass.autofill.USERNAME_ID"

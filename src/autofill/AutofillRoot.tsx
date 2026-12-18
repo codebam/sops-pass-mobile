@@ -145,9 +145,15 @@ function AutofillPicker() {
       const fillsOtp = Boolean(req?.hasOtp && payload.otp);
 
       if (req?.active && !fillsUsername && !fillsPassword && !fillsOtp) {
-        setErrorNote(
-          `“${item.credential.path}” does not contain a matching field for this form.`,
-        );
+        if (req.hasUsername && !req.hasPassword && !req.hasOtp && !payload.username) {
+          setErrorNote(`“${item.credential.path}” has no username to fill this field.`);
+        } else if (req.hasPassword && !req.hasUsername && !req.hasOtp && !payload.password) {
+          setErrorNote(`“${item.credential.path}” has no password to fill this field.`);
+        } else {
+          setErrorNote(
+            `“${item.credential.path}” does not contain a matching field for this form.`,
+          );
+        }
         return;
       }
 
