@@ -62,6 +62,7 @@ class SopsPassAutofillService : AutofillService() {
 
     val authIntent = Intent(this, AutofillActivity::class.java).apply {
       putExtra(AutofillActivity.EXTRA_WEB_DOMAIN, parsed.webDomain)
+      putExtra(AutofillActivity.EXTRA_WEB_SCHEME, parsed.webScheme)
       putExtra(AutofillActivity.EXTRA_APP_PACKAGE, parsed.appPackage)
       putExtra(AutofillActivity.EXTRA_USERNAME_ID, parsed.usernameId)
       putExtra(AutofillActivity.EXTRA_PASSWORD_ID, parsed.passwordId)

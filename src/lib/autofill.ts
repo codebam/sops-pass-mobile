@@ -12,6 +12,7 @@ export interface ParsedCredential {
 
 export interface AutofillTarget {
   webDomain?: string | null;
+  webScheme?: string | null;
   appPackage?: string | null;
 }
 
@@ -471,7 +472,27 @@ function scoreCredential(
   cred: ParsedCredential,
   target: AutofillTarget,
 ): { score: number; matchKind: MatchKind } {
-  const targetDomain = normalizeDomain(target.webDomain);
+  const rawWebDomain = target.webDomain?.trim() ?? '';
+  const explicitScheme = target.webScheme?.trim().toLowerCase() || null;
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(rawWebDomain);
+  const rawScheme = schemeMatch?.[1]?.toLowerCase() ?? null;
+
+  // A supplied web origin must be unambiguous HTTPS. Bare domains remain
+  // supported for native/pre-API-28 clients that cannot supply webScheme.
+  // Invalid supplied domains fail closed instead of enabling package inference.
+  if (
+    (rawWebDomain.includes('://') && !rawScheme) ||
+    (explicitScheme && rawScheme && explicitScheme !== rawScheme) ||
+    (explicitScheme && explicitScheme !== 'https') ||
+    (rawScheme && rawScheme !== 'https')
+  ) {
+    return { score: 0, matchKind: 'none' };
+  }
+
+  const targetDomain = normalizeDomain(rawWebDomain);
+  if (rawWebDomain && !targetDomain) {
+    return { score: 0, matchKind: 'none' };
+  }
   const targetReg = targetDomain ? getRegistrableDomain(targetDomain) : null;
   const entryDomain = cred.domain;
   const entryReg = entryDomain ? getRegistrableDomain(entryDomain) : null;
