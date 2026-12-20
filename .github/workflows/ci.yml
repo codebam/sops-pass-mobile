@@ -26,9 +26,21 @@ jobs:
           cache: npm
 
       - name: Install age
+        env:
+          AGE_VERSION: '1.4.0'
+          AGE_SHA256: '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd'
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends age
+          age_archive="$RUNNER_TEMP/age-v${AGE_VERSION}-linux-amd64.tar.gz"
+          curl --fail --location --retry 3 \
+            --output "$age_archive" \
+            "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/age-v${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  ${age_archive}" | sha256sum --check --strict
+          tar --extract --gzip --file "$age_archive" \
+            --directory "$RUNNER_TEMP" age/age age/age-keygen
+          sudo install -m 0755 "$RUNNER_TEMP/age/age" /usr/local/bin/age
+          sudo install -m 0755 "$RUNNER_TEMP/age/age-keygen" /usr/local/bin/age-keygen
+          age --version
+          age-keygen --version
 
       - name: Install sops
         env:
