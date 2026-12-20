@@ -71,10 +71,14 @@ function hpkeKeySchedule(sharedSecret: Uint8Array): { key: Uint8Array; baseNonce
   const infoHash = hpkeLabeledExtract(empty, 'info_hash', HPKE_PQ_INFO);
   const ksContext = concatBytes(new Uint8Array([0]), pskIdHash, infoHash);
   const secret = hpkeLabeledExtract(sharedSecret, 'secret', empty);
-  return {
-    key: hpkeLabeledExpand(secret, 'key', ksContext, 32),
-    baseNonce: hpkeLabeledExpand(secret, 'base_nonce', ksContext, 12),
-  };
+  try {
+    return {
+      key: hpkeLabeledExpand(secret, 'key', ksContext, 32),
+      baseNonce: hpkeLabeledExpand(secret, 'base_nonce', ksContext, 12),
+    };
+  } finally {
+    secret.fill(0);
+  }
 }
 
 export function isPqIdentity(raw: string): boolean {
@@ -127,30 +131,46 @@ function decodeIdentity(raw: string): DecodedIdentity {
 /** Generate a fresh post-quantum hybrid age (ML-KEM-768 + X25519) identity on-device. */
 export async function generateAgeKeyPair(): Promise<AgeKeyPair> {
   const seed = randomBytes(32);
-  const kp = ml_kem768_x25519.keygen(seed);
-  return {
-    identity: bech32.encode('AGE-SECRET-KEY-PQ-', bech32.toWords(seed), BECH32_PQ_LIMIT).toUpperCase(),
-    recipient: bech32.encode('age1pq', bech32.toWords(kp.publicKey), BECH32_PQ_LIMIT),
-  };
+  let kp: { publicKey: Uint8Array; secretKey: Uint8Array } | null = null;
+  try {
+    kp = ml_kem768_x25519.keygen(seed);
+    return {
+      identity: bech32.encode('AGE-SECRET-KEY-PQ-', bech32.toWords(seed), BECH32_PQ_LIMIT).toUpperCase(),
+      recipient: bech32.encode('age1pq', bech32.toWords(kp.publicKey), BECH32_PQ_LIMIT),
+    };
+  } finally {
+    seed.fill(0);
+    kp?.secretKey.fill(0);
+  }
 }
 
 /** Generate a classical X25519 age keypair (retained for compatibility tests). */
 export async function generateClassicalAgeKeyPair(): Promise<AgeKeyPair> {
   const scalar = randomBytes(32);
-  return {
-    identity: bech32.encodeFromBytes('AGE-SECRET-KEY-', scalar).toUpperCase(),
-    recipient: bech32.encodeFromBytes('age', x25519.scalarMultBase(scalar)),
-  };
+  try {
+    return {
+      identity: bech32.encodeFromBytes('AGE-SECRET-KEY-', scalar).toUpperCase(),
+      recipient: bech32.encodeFromBytes('age', x25519.scalarMultBase(scalar)),
+    };
+  } finally {
+    scalar.fill(0);
+  }
 }
 
 /** Derive the public recipient for an identity string (throws on malformed input). */
 export async function recipientForIdentity(identity: string): Promise<string> {
   const decoded = decodeIdentity(identity);
-  if (decoded.kind === 'pq') {
-    const kp = ml_kem768_x25519.keygen(decoded.bytes);
-    return bech32.encode('age1pq', bech32.toWords(kp.publicKey), BECH32_PQ_LIMIT);
+  let kp: { publicKey: Uint8Array; secretKey: Uint8Array } | null = null;
+  try {
+    if (decoded.kind === 'pq') {
+      kp = ml_kem768_x25519.keygen(decoded.bytes);
+      return bech32.encode('age1pq', bech32.toWords(kp.publicKey), BECH32_PQ_LIMIT);
+    }
+    return bech32.encodeFromBytes('age', x25519.scalarMultBase(decoded.bytes));
+  } finally {
+    decoded.bytes.fill(0);
+    kp?.secretKey.fill(0);
   }
-  return bech32.encodeFromBytes('age', x25519.scalarMultBase(decoded.bytes));
 }
 
 export function looksLikeAgeIdentity(s: string): boolean {
@@ -161,59 +181,114 @@ export function looksLikeAgeRecipient(s: string): boolean {
   return /^\s*(?:age1pq1[0-9a-z]{1900,2050}|age1[0-9a-z]{50,64})\s*$/.test(s);
 }
 
+export interface PreparedAgeIdentity {
+  /** Public recipient string derived once from the identity. */
+  recipient: string;
+  /** Reusable pure-JS age `Identity` backed by the derived keypair/scalar. */
+  identity: Identity;
+  /** Zeroes held secret key material. */
+  dispose(): void;
+}
+
 /**
- * A custom age `Identity` whose stanza unwrap is pure JS — supports both
- * ML-KEM-768+X25519 (`mlkem768x25519`) and classical `X25519` without WebCrypto.
+ * Derive an identity's recipient and reusable pure-JS `Identity` once, so callers
+ * iterating across multiple stanzas avoid repeating `ml_kem768_x25519.keygen`.
+ * Call `dispose()` in a `finally` block when done to zero secret key material.
  */
-export function makeAgeIdentity(rawIdentity: string): Identity {
+export function prepareAgeIdentity(rawIdentity: string): PreparedAgeIdentity {
   const decoded = decodeIdentity(rawIdentity);
   if (decoded.kind === 'pq') {
-    const kp = ml_kem768_x25519.keygen(decoded.bytes);
+    let kp: { publicKey: Uint8Array; secretKey: Uint8Array };
+    try {
+      kp = ml_kem768_x25519.keygen(decoded.bytes);
+    } finally {
+      decoded.bytes.fill(0);
+    }
+    const recipient = bech32.encode('age1pq', bech32.toWords(kp.publicKey), BECH32_PQ_LIMIT);
     return {
-      unwrapFileKey(stanzas: Stanza[]): Uint8Array | null {
-        for (const s of stanzas) {
-          if (s.args.length < 1 || s.args[0] !== 'mlkem768x25519') continue;
-          if (s.args.length !== 2) throw new Error('invalid mlkem768x25519 stanza');
-          const enc = base64nopad.decode(s.args[1]);
-          if (enc.length !== 1120) throw new Error('invalid mlkem768x25519 stanza');
-          if (s.body.length !== 32) throw new Error('invalid stanza');
-          const sharedSecret = ml_kem768_x25519.decapsulate(enc, kp.secretKey);
-          const { key, baseNonce } = hpkeKeySchedule(sharedSecret);
-          try {
-            return chacha20poly1305(key, baseNonce).decrypt(s.body);
-          } catch {
-            /* not our stanza (different recipient) — try the next one */
+      recipient,
+      identity: {
+        unwrapFileKey(stanzas: Stanza[]): Uint8Array | null {
+          for (const s of stanzas) {
+            if (s.args.length < 1 || s.args[0] !== 'mlkem768x25519') continue;
+            if (s.args.length !== 2) throw new Error('invalid mlkem768x25519 stanza');
+            const enc = base64nopad.decode(s.args[1]);
+            if (enc.length !== 1120) throw new Error('invalid mlkem768x25519 stanza');
+            if (s.body.length !== 32) throw new Error('invalid stanza');
+            const sharedSecret = ml_kem768_x25519.decapsulate(enc, kp.secretKey);
+            let key: Uint8Array | null = null;
+            let baseNonce: Uint8Array | null = null;
+            try {
+              const sched = hpkeKeySchedule(sharedSecret);
+              key = sched.key;
+              baseNonce = sched.baseNonce;
+              return chacha20poly1305(key, baseNonce).decrypt(s.body);
+            } catch {
+              /* not our stanza (different recipient) — try the next one */
+            } finally {
+              sharedSecret.fill(0);
+              key?.fill(0);
+              baseNonce?.fill(0);
+            }
           }
-        }
-        return null;
+          return null;
+        },
+      },
+      dispose() {
+        kp.secretKey.fill(0);
       },
     };
   }
 
   const scalar = decoded.bytes;
-  const recipient = x25519.scalarMultBase(scalar);
+  let pubKey: Uint8Array;
+  try {
+    pubKey = x25519.scalarMultBase(scalar);
+  } catch (e) {
+    scalar.fill(0);
+    throw e;
+  }
+  const recipient = bech32.encodeFromBytes('age', pubKey);
   return {
-    unwrapFileKey(stanzas: Stanza[]): Uint8Array | null {
-      for (const s of stanzas) {
-        if (s.args.length < 1 || s.args[0] !== 'X25519') continue;
-        if (s.args.length !== 2) throw new Error('invalid X25519 stanza');
-        const share = base64nopad.decode(s.args[1]);
-        if (share.length !== 32) throw new Error('invalid X25519 stanza');
-        if (s.body.length !== 32) throw new Error('invalid stanza');
-        const secret = x25519.scalarMult(scalar, share);
-        const salt = new Uint8Array(64);
-        salt.set(share, 0);
-        salt.set(recipient, 32);
-        const key = hkdf(sha256, secret, salt, X25519_LABEL, 32);
-        try {
-          return chacha20poly1305(key, new Uint8Array(12)).decrypt(s.body);
-        } catch {
-          /* not our stanza (different recipient) — try the next one */
+    recipient,
+    identity: {
+      unwrapFileKey(stanzas: Stanza[]): Uint8Array | null {
+        for (const s of stanzas) {
+          if (s.args.length < 1 || s.args[0] !== 'X25519') continue;
+          if (s.args.length !== 2) throw new Error('invalid X25519 stanza');
+          const share = base64nopad.decode(s.args[1]);
+          if (share.length !== 32) throw new Error('invalid X25519 stanza');
+          if (s.body.length !== 32) throw new Error('invalid stanza');
+          const secret = x25519.scalarMult(scalar, share);
+          const salt = new Uint8Array(64);
+          salt.set(share, 0);
+          salt.set(pubKey, 32);
+          let key: Uint8Array | null = null;
+          try {
+            key = hkdf(sha256, secret, salt, X25519_LABEL, 32);
+            return chacha20poly1305(key, new Uint8Array(12)).decrypt(s.body);
+          } catch {
+            /* not our stanza (different recipient) — try the next one */
+          } finally {
+            secret.fill(0);
+            key?.fill(0);
+          }
         }
-      }
-      return null;
+        return null;
+      },
+    },
+    dispose() {
+      scalar.fill(0);
     },
   };
+}
+
+/**
+ * A custom age `Identity` whose stanza unwrap is pure JS — supports both
+ * ML-KEM-768+X25519 (`mlkem768x25519`) and classical `X25519` without WebCrypto.
+ */
+export function makeAgeIdentity(rawIdentity: string): Identity {
+  return prepareAgeIdentity(rawIdentity).identity;
 }
 
 /**
@@ -231,9 +306,19 @@ export function makeAgeRecipient(rawRecipient: string): Recipient {
     return {
       wrapFileKey(fileKey: Uint8Array): Stanza[] {
         const { cipherText, sharedSecret } = ml_kem768_x25519.encapsulate(pubKey);
-        const { key, baseNonce } = hpkeKeySchedule(sharedSecret);
-        const body = chacha20poly1305(key, baseNonce).encrypt(fileKey);
-        return [{ args: ['mlkem768x25519', base64nopad.encode(cipherText)], body }];
+        let key: Uint8Array | null = null;
+        let baseNonce: Uint8Array | null = null;
+        try {
+          const sched = hpkeKeySchedule(sharedSecret);
+          key = sched.key;
+          baseNonce = sched.baseNonce;
+          const body = chacha20poly1305(key, baseNonce).encrypt(fileKey);
+          return [{ args: ['mlkem768x25519', base64nopad.encode(cipherText)], body }];
+        } finally {
+          sharedSecret.fill(0);
+          key?.fill(0);
+          baseNonce?.fill(0);
+        }
       },
     };
   }
@@ -246,14 +331,22 @@ export function makeAgeRecipient(rawRecipient: string): Recipient {
   return {
     wrapFileKey(fileKey: Uint8Array): Stanza[] {
       const eph = randomBytes(32);
-      const share = x25519.scalarMultBase(eph);
-      const secret = x25519.scalarMult(eph, pubKey);
-      const salt = new Uint8Array(64);
-      salt.set(share, 0);
-      salt.set(pubKey, 32);
-      const key = hkdf(sha256, secret, salt, X25519_LABEL, 32);
-      const body = chacha20poly1305(key, new Uint8Array(12)).encrypt(fileKey);
-      return [{ args: ['X25519', base64nopad.encode(share)], body }];
+      let secret: Uint8Array | null = null;
+      let key: Uint8Array | null = null;
+      try {
+        const share = x25519.scalarMultBase(eph);
+        secret = x25519.scalarMult(eph, pubKey);
+        const salt = new Uint8Array(64);
+        salt.set(share, 0);
+        salt.set(pubKey, 32);
+        key = hkdf(sha256, secret, salt, X25519_LABEL, 32);
+        const body = chacha20poly1305(key, new Uint8Array(12)).encrypt(fileKey);
+        return [{ args: ['X25519', base64nopad.encode(share)], body }];
+      } finally {
+        eph.fill(0);
+        secret?.fill(0);
+        key?.fill(0);
+      }
     },
   };
 }

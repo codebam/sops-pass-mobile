@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as age from 'age-encryption';
 import {
   generateAgeKeyPair,
   generateClassicalAgeKeyPair,
@@ -10,6 +11,7 @@ import {
   isPqRecipient,
   looksLikeAgeIdentity,
   looksLikeAgeRecipient,
+  prepareAgeIdentity,
   recipientForIdentity,
 } from '../age';
 import { decryptSopsYaml } from '../sops';
@@ -107,6 +109,60 @@ describe('post-quantum age (ML-KEM-768 + X25519)', () => {
       expect(res.message).toContain('PASS');
     } finally {
       globalThis.Response = OrigResponse;
+    }
+  });
+
+  it('hoists PQ keygen to once per identity across multiple stanzas and zeroes secrets on dispose (SPM-17)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sops-pass-hoist-'));
+    try {
+      const k0 = await generateAgeKeyPair();
+      const k1 = await generateAgeKeyPair();
+      const k2 = await generateAgeKeyPair();
+      const plainPath = join(dir, 'plain.yaml');
+      writeFileSync(plainPath, 'secret: multi-stanza-hoist\n');
+      const encrypted = execFileSync('sops', ['--config', '/dev/null', '-e', plainPath], {
+        encoding: 'utf8',
+        env: { ...process.env, SOPS_AGE_RECIPIENTS: `${k0.recipient},${k1.recipient},${k2.recipient}` },
+      });
+
+      const stranger = await generateAgeKeyPair();
+      const seenIdentities: unknown[] = [];
+      const origAdd = age.Decrypter.prototype.addIdentity;
+      const spy = vi.spyOn(age.Decrypter.prototype, 'addIdentity').mockImplementation(function (
+        this: age.Decrypter,
+        id: string | CryptoKey | age.Identity,
+      ) {
+        seenIdentities.push(id);
+        return origAdd.call(this, id);
+      });
+      try {
+        const res = await decryptSopsYaml(encrypted, [stranger.identity, k2.identity]);
+        expect(res.macVerified).toBe(true);
+        expect(res.usedRecipient).toBe(k2.recipient);
+        // 3 stanzas tried with stranger + 1 matching stanza with k2 = 4 calls, but only 2 distinct Identity instances (1 per identity).
+        expect(seenIdentities.length).toBe(4);
+        expect(new Set(seenIdentities).size).toBe(2);
+      } finally {
+        spy.mockRestore();
+      }
+
+      // Calling dispose() zeroes the held secret key so unwrapFileKey can no longer decrypt.
+      const e = new age.Encrypter();
+      const { makeAgeRecipient, encryptToBytes } = await import('../age');
+      e.addRecipient(makeAgeRecipient(k0.recipient));
+      const blob = await encryptToBytes(e, new Uint8Array(32).fill(7));
+      const prepared = prepareAgeIdentity(k0.identity);
+      expect(prepared.recipient).toBe(k0.recipient);
+      const d1 = new age.Decrypter();
+      d1.addIdentity(prepared.identity);
+      const { decryptToBytes } = await import('../age');
+      expect(Array.from(await decryptToBytes(d1, blob))).toEqual(Array.from(new Uint8Array(32).fill(7)));
+      prepared.dispose();
+      const d2 = new age.Decrypter();
+      d2.addIdentity(prepared.identity);
+      await expect(decryptToBytes(d2, blob)).rejects.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

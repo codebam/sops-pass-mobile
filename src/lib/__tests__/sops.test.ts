@@ -1,15 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { parse as parseYaml } from 'yaml';
+import { stringify as stringifyYaml, parse as parseYaml } from 'yaml';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   decryptSopsYaml,
   MAC_ONLY_ENCRYPTED_INIT,
   NoMatchingIdentityError,
   SopsError,
+  SopsFormatError,
+  SopsIntegrityError,
   normalizeRfc3339,
+  shouldBeEncrypted,
+  toMacBytes,
 } from '../sops';
 import { generateAgeKeyPair, recipientForIdentity } from '../age';
 import { flattenVault } from '../types';
@@ -131,5 +137,91 @@ describe('sops v3 decryptor', () => {
     expect(otp).toBeDefined();
     expect(otp!.value).toContain('otpauth://');
     expect(entries.map((e) => e.path)).toContain('nested/service.com/alice@example.com');
+  });
+
+  // SPM-01: fail closed on missing/empty/non-string sops.mac
+  it('rejects a document with stripped sops.mac and injected plaintext (SPM-01)', async () => {
+    const doc = parseYaml(ENC) as Record<string, unknown>;
+    const sops = doc.sops as Record<string, unknown>;
+    delete sops.mac;
+    sops.unencrypted_regex = '.*';
+    doc.fake_entry = 'attacker-controlled-plaintext';
+    const forged = stringifyYaml(doc);
+
+    await expect(decryptSopsYaml(forged, ID_B)).rejects.toBeInstanceOf(SopsIntegrityError);
+    // Explicit test-only opt-in still allows parsing for diagnostic/unit cases.
+    const optedIn = await decryptSopsYaml(forged, ID_B, { allowMissingMac: true });
+    expect(optedIn.macVerified).toBe(false);
+    expect(optedIn.data.fake_entry).toBe('attacker-controlled-plaintext');
+  });
+
+  it('rejects empty, whitespace-only, and non-string sops.mac (SPM-01)', async () => {
+    for (const badMac of ['', '   ', 12345, null]) {
+      const doc = parseYaml(ENC) as Record<string, unknown>;
+      (doc.sops as Record<string, unknown>).mac = badMac;
+      await expect(decryptSopsYaml(stringifyYaml(doc), ID_B)).rejects.toBeInstanceOf(SopsIntegrityError);
+    }
+  });
+
+  // SPM-08: malformed fallback identity must not block valid primary identity
+  it('ignores a malformed fallback identity when a valid primary matches (SPM-08)', async () => {
+    const pubB = readFileSync(join(FIX, 'testkey-b.pub'), 'utf8').trim();
+    const res = await decryptSopsYaml(ENC, [ID_B, 'AGE-SECRET-KEY-1CORRUPT']);
+    expect(res.macVerified).toBe(true);
+    expect(res.usedRecipient).toBe(pubB);
+    expect(res.data).toEqual(EXPECTED);
+  });
+
+  it('falls through a malformed primary identity to a valid fallback (SPM-08)', async () => {
+    const pubA = readFileSync(join(FIX, 'testkey-a.pub'), 'utf8').trim();
+    const res = await decryptSopsYaml(ENC, ['AGE-SECRET-KEY-1CORRUPT', ID_A]);
+    expect(res.macVerified).toBe(true);
+    expect(res.usedRecipient).toBe(pubA);
+    expect(res.data).toEqual(EXPECTED);
+  });
+
+  it('throws NoMatchingIdentityError when only malformed identities are supplied (SPM-08)', async () => {
+    await expect(decryptSopsYaml(ENC, ['AGE-SECRET-KEY-1CORRUPT'])).rejects.toBeInstanceOf(NoMatchingIdentityError);
+  });
+
+  // SPM-20: numeric MAC formatting/precision + invalid metadata regex fail-closed
+  it('formats large/tiny/bigint numbers without scientific notation in toMacBytes (SPM-20)', () => {
+    const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+    expect(dec(toMacBytes(1e21))).toBe('1000000000000000000000');
+    expect(dec(toMacBytes(1.23e21))).toBe('1230000000000000000000');
+    expect(dec(toMacBytes(-1.5e-7))).toBe('-0.00000015');
+    expect(dec(toMacBytes(-0))).toBe('-0');
+    expect(dec(toMacBytes(9007199254740993n))).toBe('9007199254740993');
+    expect(() => toMacBytes(Number.POSITIVE_INFINITY)).toThrow(SopsFormatError);
+    expect(() => toMacBytes(Number.NaN)).toThrow(SopsFormatError);
+  });
+
+  it('verifies MAC on sops-encrypted int64 > 2^53 and float 1e21 (SPM-20)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sops-pass-num-'));
+    try {
+      const pubA = readFileSync(join(FIX, 'testkey-a.pub'), 'utf8').trim();
+      const plainPath = join(dir, 'plain.yaml');
+      writeFileSync(plainPath, 'big_int: 9007199254740993\nbig_float: 1000000000000000000000.5\nsci_float: 1e21\n');
+      const encrypted = execFileSync('sops', ['--config', '/dev/null', '-e', plainPath], {
+        encoding: 'utf8',
+        env: { ...process.env, SOPS_AGE_RECIPIENTS: pubA },
+      });
+      const res = await decryptSopsYaml(encrypted, ID_A);
+      expect(res.macVerified).toBe(true);
+      expect(res.data.big_int).toBe(9007199254740993n);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('throws SopsFormatError on invalid unencrypted_regex or encrypted_regex (SPM-20)', async () => {
+    expect(() => shouldBeEncrypted(['foo'], { unencrypted_regex: '[invalid' })).toThrow(SopsFormatError);
+    expect(() => shouldBeEncrypted(['foo'], { encrypted_regex: '(unclosed' })).toThrow(SopsFormatError);
+
+    for (const field of ['unencrypted_regex', 'encrypted_regex'] as const) {
+      const doc = parseYaml(ENC) as Record<string, unknown>;
+      (doc.sops as Record<string, unknown>)[field] = '[invalid';
+      await expect(decryptSopsYaml(stringifyYaml(doc), ID_B)).rejects.toBeInstanceOf(SopsFormatError);
+    }
   });
 });

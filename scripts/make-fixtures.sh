@@ -16,8 +16,13 @@ FIX=test/fixtures
 rm -rf "$FIX"
 mkdir -p "$FIX"
 
-age-keygen -o "$FIX/testkey-a.txt" 2>/dev/null
-age-keygen -o "$FIX/testkey-b.txt" 2>/dev/null
+AGE_KEYGEN_ARGS=()
+if age-keygen --help 2>&1 | grep -q -- '-pq=false'; then
+  AGE_KEYGEN_ARGS=(-pq=false)
+fi
+
+age-keygen "${AGE_KEYGEN_ARGS[@]}" -o "$FIX/testkey-a.txt" 2>/dev/null
+age-keygen "${AGE_KEYGEN_ARGS[@]}" -o "$FIX/testkey-b.txt" 2>/dev/null
 KEY_A=$(age-keygen -y "$FIX/testkey-a.txt")
 KEY_B=$(age-keygen -y "$FIX/testkey-b.txt")
 printf '%s\n' "$KEY_A" >"$FIX/testkey-a.pub"
