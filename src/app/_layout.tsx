@@ -31,16 +31,19 @@ export default function RootLayout() {
     if (Platform.OS !== 'web') void SystemUI.setBackgroundColorAsync(colors.bg);
   }, []);
 
-  return (
-    <SafeAreaProvider>
-      <ThemeProvider value={navTheme}>
-        <AppProvider>
-          <StatusBar style="light" />
-          <LockGate />
-        </AppProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>
+  const content = (
+    <ThemeProvider value={navTheme}>
+      <AppProvider>
+        <StatusBar style="light" />
+        <LockGate />
+      </AppProvider>
+    </ThemeProvider>
   );
+
+  // SDK 58 disables automatic safe-area measurements on web. Web screens use
+  // CSS env() insets instead; native retains the existing provider behavior.
+  if (Platform.OS === 'web') return content;
+  return <SafeAreaProvider>{content}</SafeAreaProvider>;
 }
 
 /**

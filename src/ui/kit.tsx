@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -70,7 +71,16 @@ export async function copyText(text: string, autoClearMs?: number): Promise<void
   }
 }
 
+const webSafeAreaStyle = {
+  paddingTop: 'env(safe-area-inset-top, 0px)',
+  paddingRight: 'env(safe-area-inset-right, 0px)',
+  paddingLeft: 'env(safe-area-inset-left, 0px)',
+} as unknown as ViewStyle;
+
 export function Screen({ children, style }: { children: React.ReactNode; style?: StyleProp<ViewStyle> }) {
+  if (Platform.OS === 'web') {
+    return <View style={[styles.screen, webSafeAreaStyle, style]}>{children}</View>;
+  }
   return (
     <SafeAreaView style={[styles.screen, style]} edges={['top', 'left', 'right']}>
       {children}
