@@ -16,7 +16,7 @@ import { sha256, sha512 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { base64 } from '@scure/base';
 import { parse as parseYaml } from 'yaml';
-import { decryptToBytes, makeAgeIdentity, recipientForIdentity } from './age';
+import { decryptToBytes, prepareAgeIdentity, type PreparedAgeIdentity } from './age';
 import { utf8Decode, utf8Encode } from './utf8';
 
 export class SopsError extends Error {
@@ -60,11 +60,19 @@ export interface SopsMetadata {
   [key: string]: unknown;
 }
 
+export interface DecryptSopsOptions {
+  /**
+   * Test-only opt-in to allow documents with a missing, empty, or non-string `sops.mac`.
+   * Production callers must leave this unset so decryption fails closed with `SopsIntegrityError`.
+   */
+  allowMissingMac?: boolean;
+}
+
 export interface DecryptedSops {
   /** The decrypted data tree (top-level `sops` metadata key removed). */
   data: Record<string, unknown>;
   metadata: SopsMetadata;
-  /** Present when the file stored a MAC and it verified (always, unless absent). */
+  /** True when the file's stored MAC verified (false only under explicit `allowMissingMac`). */
   macVerified: boolean;
   /** Which recipient string unwrapped the data key (primary vs fallback during key migration). */
   usedRecipient?: string;
@@ -104,12 +112,14 @@ export function toPlain(v: unknown): unknown {
 // sops value decryption (aes/cipher.go)
 // ---------------------------------------------------------------------------
 
-/**
- * Decrypt one sops-format value (`ENC[AES256_GCM,...]`) or an empty string.
- * `additionalData` is the sops AAD: the ":"-joined key path with a trailing ":".
- */
-export function decryptValue(ciphertext: string, key: Uint8Array, additionalData: string): unknown {
-  if (ciphertext === '') return ''; // sops' isEmpty() path
+interface DecryptedLeaf {
+  value: unknown;
+  /** Exact raw plaintext bytes for numeric datatypes to avoid JS float/int precision drift in MAC hashing. */
+  rawMacBytes?: Uint8Array;
+}
+
+function decryptValueInternal(ciphertext: string, key: Uint8Array, additionalData: string): DecryptedLeaf {
+  if (ciphertext === '') return { value: '' }; // sops' isEmpty() path
   const m = ENC_RE.exec(ciphertext);
   if (!m) {
     throw new SopsFormatError(`value does not match sops' data format: ${ciphertext.slice(0, 24)}...`);
@@ -126,27 +136,41 @@ export function decryptValue(ciphertext: string, key: Uint8Array, additionalData
   }
   switch (datatype) {
     case 'str':
-      return utf8Decode(decryptedBytes);
+      return { value: utf8Decode(decryptedBytes) };
     case 'bytes':
-      return decryptedBytes;
-    case 'int':
-      return parseInt(utf8Decode(decryptedBytes), 10);
-    case 'float':
-      return parseFloat(utf8Decode(decryptedBytes));
+      return { value: decryptedBytes };
+    case 'int': {
+      const s = utf8Decode(decryptedBytes);
+      if (!/^-?\d+$/.test(s)) throw new SopsFormatError(`invalid int value: ${s}`);
+      const n = Number(s);
+      return { value: Number.isSafeInteger(n) ? n : BigInt(s), rawMacBytes: decryptedBytes };
+    }
+    case 'float': {
+      const s = utf8Decode(decryptedBytes);
+      return { value: parseFloat(s), rawMacBytes: decryptedBytes };
+    }
     case 'bool': {
       // Go strconv.ParseBool accepts these
       const s = utf8Decode(decryptedBytes);
-      if (['1', 't', 'T', 'TRUE', 'true', 'True'].includes(s)) return true;
-      if (['0', 'f', 'F', 'FALSE', 'false', 'False'].includes(s)) return false;
+      if (['1', 't', 'T', 'TRUE', 'true', 'True'].includes(s)) return { value: true };
+      if (['0', 'f', 'F', 'FALSE', 'false', 'False'].includes(s)) return { value: false };
       throw new SopsFormatError(`invalid bool value: ${s}`);
     }
     case 'time':
-      return utf8Decode(decryptedBytes);
+      return { value: utf8Decode(decryptedBytes) };
     case 'comment':
-      return utf8Decode(decryptedBytes);
+      return { value: utf8Decode(decryptedBytes) };
     default:
       throw new SopsFormatError(`unknown datatype: ${datatype}`);
   }
+}
+
+/**
+ * Decrypt one sops-format value (`ENC[AES256_GCM,...]`) or an empty string.
+ * `additionalData` is the sops AAD: the ":"-joined key path with a trailing ":".
+ */
+export function decryptValue(ciphertext: string, key: Uint8Array, additionalData: string): unknown {
+  return decryptValueInternal(ciphertext, key, additionalData).value;
 }
 
 // ---------------------------------------------------------------------------
@@ -184,7 +208,7 @@ export function shouldBeEncrypted(path: string[], meta: SopsMetadata): boolean {
   }
   if (unencRegex) {
     for (const p of path) {
-      if (safeMatch(unencRegex, p)) {
+      if (safeMatch(unencRegex, p, 'unencrypted_regex')) {
         encrypted = false;
         break;
       }
@@ -193,7 +217,7 @@ export function shouldBeEncrypted(path: string[], meta: SopsMetadata): boolean {
   if (encRegex) {
     encrypted = false;
     for (const p of path) {
-      if (safeMatch(encRegex, p)) {
+      if (safeMatch(encRegex, p, 'encrypted_regex')) {
         encrypted = true;
         break;
       }
@@ -202,21 +226,54 @@ export function shouldBeEncrypted(path: string[], meta: SopsMetadata): boolean {
   return encrypted;
 }
 
-function safeMatch(pattern: string, s: string): boolean {
+function compileMetaRegex(pattern: string, field: string): RegExp {
   try {
-    return new RegExp(pattern).test(s);
-  } catch {
-    return false;
+    return new RegExp(pattern);
+  } catch (e) {
+    throw new SopsFormatError(
+      `invalid ${field} regex ${JSON.stringify(pattern)}: ${e instanceof Error ? e.message : String(e)}`,
+    );
   }
+}
+
+function safeMatch(pattern: string, s: string, field: string): boolean {
+  return compileMetaRegex(pattern, field).test(s);
+}
+
+/** Format a finite JS number without scientific notation, matching Go's strconv.FormatFloat(n, 'f', -1, 64). */
+function formatNumberForMac(n: number): string {
+  if (!Number.isFinite(n)) {
+    throw new SopsFormatError(`non-finite number cannot be converted to MAC bytes: ${n}`);
+  }
+  if (Object.is(n, -0)) return '-0';
+  const s = String(n);
+  const expIdx = s.search(/[eE]/);
+  if (expIdx === -1) return s;
+
+  const neg = s.startsWith('-');
+  const mantissa = neg ? s.slice(1, expIdx) : s.slice(0, expIdx);
+  const exp = parseInt(s.slice(expIdx + 1), 10);
+  const dotIdx = mantissa.indexOf('.');
+  const digits = dotIdx === -1 ? mantissa : mantissa.slice(0, dotIdx) + mantissa.slice(dotIdx + 1);
+  const intLen = dotIdx === -1 ? mantissa.length : dotIdx;
+  const newDot = intLen + exp;
+
+  let out: string;
+  if (newDot <= 0) {
+    out = '0.' + '0'.repeat(-newDot) + digits;
+  } else if (newDot >= digits.length) {
+    out = digits + '0'.repeat(newDot - digits.length);
+  } else {
+    out = digits.slice(0, newDot) + '.' + digits.slice(newDot);
+  }
+  return neg ? '-' + out : out;
 }
 
 /** sops sops.go ToBytes(): value -> bytes fed into the MAC hash. */
 export function toMacBytes(v: unknown): Uint8Array {
   if (typeof v === 'string') return utf8(v);
-  if (typeof v === 'number') {
-    // Go: int -> Itoa; float64 -> FormatFloat('f', -1, 64). Number.isInteger covers the int case.
-    return utf8(String(v));
-  }
+  if (typeof v === 'bigint') return utf8(v.toString(10));
+  if (typeof v === 'number') return utf8(formatNumberForMac(v));
   if (typeof v === 'boolean') return utf8(v ? 'True' : 'False');
   if (v instanceof Uint8Array) return v;
   throw new SopsFormatError(`cannot convert ${typeof v} to MAC bytes`);
@@ -258,15 +315,18 @@ function walkValue(v: unknown, path: string[], ctx: WalkCtx): unknown {
 
   const encrypted = shouldBeEncrypted(path, ctx.meta);
   let out: unknown = v;
+  let rawMacBytes: Uint8Array | undefined;
   if (encrypted) {
     if (typeof v !== 'string') {
       throw new SopsFormatError(`expected encrypted value as string, but got ${typeof v} at ${path.join('/')}`);
     }
     const pathString = path.join(':') + ':';
-    out = decryptValue(v, ctx.dataKey, pathString);
+    const leaf = decryptValueInternal(v, ctx.dataKey, pathString);
+    out = leaf.value;
+    rawMacBytes = leaf.rawMacBytes;
   }
   if (!ctx.macOnlyEncrypted || encrypted) {
-    ctx.macHash.update(toMacBytes(out));
+    ctx.macHash.update(rawMacBytes ?? toMacBytes(out));
   }
   return out;
 }
@@ -301,34 +361,44 @@ export async function unwrapDataKey(
   if (idList.length === 0) {
     throw new SopsFormatError('no age identity provided');
   }
-  const recipients = await Promise.all(idList.map((id) => recipientForIdentity(id)));
   let lastErr: unknown = null;
+  let primaryRecipient: string | null = null;
 
-  for (let i = 0; i < idList.length; i++) {
-    const id = idList[i];
-    const rec = recipients[i];
-    // Try our own stanza first (matching recipient), then any other (covers stanza order oddities).
-    const ordered = [...stanzas].sort((a, b) => Number(b.recipient === rec) - Number(a.recipient === rec));
-    for (const st of ordered) {
-      if (typeof st.enc !== 'string' || st.enc.length === 0) continue;
-      try {
-        const d = new age.Decrypter();
-        d.addIdentity(makeAgeIdentity(id));
-        const blob = age.armor.decode(st.enc);
-        const key = await decryptToBytes(d, blob);
-        if (key.length !== 32) {
-          throw new SopsFormatError(`unexpected data key length ${key.length} (expected 32)`);
+  for (const id of idList) {
+    let prepared: PreparedAgeIdentity | null = null;
+    try {
+      prepared = prepareAgeIdentity(id);
+      const rec = prepared.recipient;
+      if (primaryRecipient === null) primaryRecipient = rec;
+      // Try our own stanza first (matching recipient), then any other (covers stanza order oddities).
+      const ordered = [...stanzas].sort((a, b) => Number(b.recipient === rec) - Number(a.recipient === rec));
+      for (const st of ordered) {
+        if (typeof st.enc !== 'string' || st.enc.length === 0) continue;
+        try {
+          const d = new age.Decrypter();
+          d.addIdentity(prepared.identity);
+          const blob = age.armor.decode(st.enc);
+          const key = await decryptToBytes(d, blob);
+          if (key.length !== 32) {
+            key.fill(0);
+            throw new SopsFormatError(`unexpected data key length ${key.length} (expected 32)`);
+          }
+          return { dataKey: key, usedRecipient: rec };
+        } catch (e) {
+          lastErr = e;
         }
-        return { dataKey: key, usedRecipient: rec };
-      } catch (e) {
-        lastErr = e;
       }
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      prepared?.dispose();
     }
   }
 
   const fileRecipients = stanzas.map((s) => s.recipient).filter((r): r is string => typeof r === 'string' && r.length > 0);
+  const who = primaryRecipient ?? '<invalid identity>';
   throw new NoMatchingIdentityError(
-    `this device's recipient is ${recipients[0]}. This file's recipients are: ${fileRecipients.join(', ')}. ` +
+    `this device's recipient is ${who}. This file's recipients are: ${fileRecipients.join(', ')}. ` +
       `If the device key was re-generated, add the current recipient (Settings → Device key) to .sops.yaml ` +
       `and run \`sops updatekeys\`; (last error: ${lastErr instanceof Error ? lastErr.message : String(lastErr)})`,
   );
@@ -340,17 +410,32 @@ export async function unwrapDataKey(
 
 /**
  * Decrypt a sops YAML document (the whole encrypted file contents) with one or more age identity strings.
- * Verifies the sops MAC; throws SopsIntegrityError on mismatch.
+ * Verifies the sops MAC; throws SopsIntegrityError if the MAC is missing, empty, non-string, or mismatched
+ * (unless `options.allowMissingMac` is explicitly set for tests).
  */
 export async function decryptSopsYaml(
   encryptedText: string,
   identities: string | string[],
+  options?: DecryptSopsOptions,
 ): Promise<DecryptedSops> {
   const doc = parseYaml(encryptedText, { mapAsMap: true });
   if (!(doc instanceof Map)) throw new SopsFormatError('expected a YAML mapping at the document root');
   const rawMeta = doc.get('sops');
   if (!(rawMeta instanceof Map)) throw new SopsFormatError('sops metadata not found in file');
   const metadata = toPlain(rawMeta) as SopsMetadata;
+
+  // Fail closed on invalid metadata regexes even on empty documents.
+  const unencRegex = metaStr(metadata, 'unencrypted_regex');
+  if (unencRegex) compileMetaRegex(unencRegex, 'unencrypted_regex');
+  const encRegex = metaStr(metadata, 'encrypted_regex');
+  if (encRegex) compileMetaRegex(encRegex, 'encrypted_regex');
+
+  // Fail closed before unwrapping or decrypting any value if sops.mac is missing/empty/non-string.
+  const storedMac = metadata.mac;
+  const hasMac = typeof storedMac === 'string' && storedMac.trim().length > 0;
+  if (!hasMac && !options?.allowMissingMac) {
+    throw new SopsIntegrityError('missing or empty sops.mac — refusing to decrypt unauthenticated file');
+  }
 
   let dataKey: Uint8Array;
   let usedRecipient: string;
@@ -366,38 +451,41 @@ export async function decryptSopsYaml(
     throw e;
   }
 
-  const ctx: WalkCtx = {
-    dataKey,
-    meta: metadata,
-    macHash: sha512.create(),
-    macOnlyEncrypted: metadata.mac_only_encrypted === true,
-  };
-  if (ctx.macOnlyEncrypted) ctx.macHash.update(MAC_ONLY_ENCRYPTED_INIT);
+  try {
+    const ctx: WalkCtx = {
+      dataKey,
+      meta: metadata,
+      macHash: sha512.create(),
+      macOnlyEncrypted: metadata.mac_only_encrypted === true,
+    };
+    if (ctx.macOnlyEncrypted) ctx.macHash.update(MAC_ONLY_ENCRYPTED_INIT);
 
-  const decrypted = new Map<unknown, unknown>();
-  for (const [k, v] of doc) {
-    if (k === 'sops') continue;
-    decrypted.set(k, walkValue(v, [String(k)], ctx));
-  }
-
-  let macVerified = false;
-  const storedMac = metadata.mac;
-  if (typeof storedMac === 'string' && storedMac.length > 0) {
-    const computed = hexUpper(ctx.macHash.digest());
-    const aad = normalizeRfc3339(typeof metadata.lastmodified === 'string' ? metadata.lastmodified : '');
-    let original: unknown;
-    try {
-      original = decryptValue(storedMac, dataKey, aad);
-    } catch (e) {
-      throw new SopsIntegrityError(
-        `stored MAC could not be read (file may be tampered with or corrupted): ${e instanceof Error ? e.message : e}`,
-      );
+    const decrypted = new Map<unknown, unknown>();
+    for (const [k, v] of doc) {
+      if (k === 'sops') continue;
+      decrypted.set(k, walkValue(v, [String(k)], ctx));
     }
-    if (typeof original !== 'string' || original.toUpperCase() !== computed) {
-      throw new SopsIntegrityError('MAC mismatch — the file was modified after it was encrypted');
-    }
-    macVerified = true;
-  }
 
-  return { data: toPlain(decrypted) as Record<string, unknown>, metadata, macVerified, usedRecipient };
+    let macVerified = false;
+    if (hasMac) {
+      const computed = hexUpper(ctx.macHash.digest());
+      const aad = normalizeRfc3339(typeof metadata.lastmodified === 'string' ? metadata.lastmodified : '');
+      let original: unknown;
+      try {
+        original = decryptValue(storedMac, dataKey, aad);
+      } catch (e) {
+        throw new SopsIntegrityError(
+          `stored MAC could not be read (file may be tampered with or corrupted): ${e instanceof Error ? e.message : e}`,
+        );
+      }
+      if (typeof original !== 'string' || original.toUpperCase() !== computed) {
+        throw new SopsIntegrityError('MAC mismatch — the file was modified after it was encrypted');
+      }
+      macVerified = true;
+    }
+
+    return { data: toPlain(decrypted) as Record<string, unknown>, metadata, macVerified, usedRecipient };
+  } finally {
+    dataKey.fill(0);
+  }
 }
