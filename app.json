@@ -38,6 +38,14 @@
         }
       ],
       [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow sops-pass to scan TOTP QR codes with your camera.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      [
         "expo-build-properties",
         {
           "android": {

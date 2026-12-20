@@ -80,6 +80,15 @@ export default function VaultScreen() {
         subtitle={subtitle}
         right={
           <View style={styles.headerActions}>
+            {vault ? (
+              <Button
+                title="+"
+                accessibilityLabel="Add entry"
+                onPress={() => router.push('/add')}
+                small
+                kind="primary"
+              />
+            ) : null}
             <Button
               title={app.syncing ? '…' : 'Sync'}
               accessibilityLabel={app.syncing ? 'Syncing' : 'Sync'}

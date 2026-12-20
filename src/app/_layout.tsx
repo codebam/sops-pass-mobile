@@ -89,7 +89,13 @@ function LockGate() {
         statusBarStyle: theme.statusBarStyle,
         animation: 'slide_from_right',
       }}
-    />
+    >
+      <Stack.Screen name="index" />
+      <Stack.Screen name="entry" />
+      <Stack.Screen name="add" />
+      <Stack.Screen name="settings" />
+      <Stack.Screen name="setup" />
+    </Stack>
   );
 }
 
