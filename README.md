@@ -4,8 +4,10 @@ Mobile client for [sops-pass](../sops-pass) — browse, search, copy and generat
 codes from the SOPS-encrypted password store in the private `codebam/nixos` repo,
 **decrypted entirely on the phone** with a key generated on the device.
 
-Runs in stock **Expo Go** on Android (SDK 57): every dependency is pure JS/TS — no
-custom native modules.
+Targets Android (Expo SDK 57) and includes a committed native Autofill service. The full
+app requires an Android development build (local or EAS) or a release build; stock Expo
+Go cannot load that native code and is only suitable for JS/TS work that does not
+exercise native Autofill.
 
 ## How it works
 
@@ -19,9 +21,11 @@ custom native modules.
 └────────────────────────────────────────┘
 ```
 
-- **On-device key** — the app generates an age X25519 keypair (`age-encryption` over
-  @noble/@scure). The public recipient (`age1…`) is added to the nixos repo; the
-  private identity (`AGE-SECRET-KEY-1…`) never leaves the phone.
+- **On-device key** — since v1.1.0, the app generates a hybrid post-quantum
+  ML-KEM-768 + X25519 age keypair (`age1pq1…`) with @noble/@scure. Existing classical
+  X25519 keys (`age1…`) remain supported for backward compatibility and migration. The
+  public recipient is added to the nixos repo; the private identity
+  (`AGE-SECRET-KEY-PQ-1…`, or legacy `AGE-SECRET-KEY-1…`) never leaves the phone.
 - **Sync** — fetches `secrets/passwords.enc.yaml` via the GitHub contents API with a
   fine-grained PAT (Contents: Read on that repo). The ciphertext is cached on disk;
   plaintext never touches disk.
@@ -32,31 +36,35 @@ custom native modules.
   `otpauth://` URIs inside entry values.
 - **Extras** — search, clipboard auto-clear (45 s, on by default), opt-in biometric
   unlock, lock-on-background, wipe.
+- **Android Autofill** — fill usernames, passwords and TOTP codes in other Android apps
+  and browsers through the committed native `AutofillService`.
 
 ## Dev setup
 
 ```sh
 npm install
 npm run fixtures   # generate sops-CLI fixtures (throwaway keys) for the test suite
-npm test           # 38 tests
+npm test           # run the unit tests
 npm run typecheck
-npx expo start     # scan the QR with Expo Go (Android, SDK 57)
+npx expo run:android       # build/install the full app, including native Autofill
+npx expo start --dev-client  # subsequent JS-only development with the installed build
 ```
 
+Use a local development build or an EAS development build for the full app, and rebuild
+after changing native code. Stock Expo Go cannot exercise the native Autofill service.
 All Expo packages were installed with `npx expo install` (SDK-pinned) — keep it that way.
 
 ### Connecting the phone (firewall-aware)
 
 The desktop firewall keeps LAN ports closed by design (`allowedTCPPorts = []`;
-only `tailscale0` & co. are trusted), so the LAN `exp://192.168.x.x:PORT` URL and QR
-code can never connect from the phone. Connect over the tailnet instead — the phone
+only `tailscale0` & co. are trusted), so the LAN development URL and QR code can never
+connect from the phone. Connect over the tailnet instead — the phone
 (`pixel-10a`) is already on it:
 
 ```sh
-# QR + URL encode the tailnet IP:
-EXPO_PACKAGER_HOSTNAME=<your-tailscale-ip> npx expo start --port 8082
-# or keep the default start and in Expo Go use "Enter URL manually":
-#   exp://<your-tailscale-ip>:8082      (MagicDNS: exp://nixos-desktop.<tailnet>.ts.net:8082)
+# Advertise a tailnet-reachable Metro URL to the development build:
+EXPO_PACKAGER_HOSTNAME=<your-tailscale-ip> npx expo start --dev-client --port 8082
+# Connect the installed development build to the URL printed by Expo.
 ```
 
 The dev server reflects the requesting host, so manifest, JS bundle and hot reload
@@ -83,16 +91,26 @@ cd android && ./gradlew assembleRelease
 Requires JDK 17+ (`JAVA_HOME` set) and `ANDROID_HOME` pointing at the SDK.
 The release variant is signed with the React Native template's debug keystore —
 fine for sideloading your own phone; use your own keystore for anything else.
-The generated `android/` project is committed, so `expo prebuild` is not needed.
+The `android/` project is committed and hand-maintained, so `expo prebuild` is not
+needed and must not overwrite its native Autofill changes.
+
+## Android Autofill setup
+
+After installing a development or release build, open **Settings → Android Autofill →
+Enable Android Autofill** in sops-pass and confirm it as the Android Autofill provider.
+Once enabled, use Android's Autofill prompt in a login form to unlock sops-pass and
+choose a vault entry. This native integration is not available in stock Expo Go.
 
 ## Onboarding the phone (one time)
 
-1. Open the app → **Generate key on this device** → copy the `age1…` recipient
-   (later visible under Settings → Device key).
+1. Open the app → **Generate key on this device** → copy the age recipient
+   (`age1pq1…` for newly generated post-quantum keys, or `age1…` for legacy classical
+   keys), later visible under Settings → Device key.
 2. On the computer, from this repo:
 
    ```sh
-   scripts/add-mobile-key.sh age1…            # NIXOS_DIR defaults to /persistent/etc/nixos
+   # NIXOS_DIR defaults to /persistent/etc/nixos; substitute an age1… recipient for a legacy key.
+   scripts/add-mobile-key.sh age1pq1…
    ```
 
    It adds `&phone` to the key list and `*phone` to the creation rule in
@@ -146,12 +164,14 @@ nonexistent branch yields GitHub's `404 — No commit found for the ref`.)
 | `GitHub 401` | token invalid/expired/revoked |
 | decrypt error mentioning the identity | phone recipient not in `.sops.yaml`, or `updatekeys` not run/committed/pushed |
 | `MAC mismatch` | file changed after encryption, or not the sops-encrypted vault |
-| QR won't connect | Expected on LAN: the NixOS firewall blocks dev ports from `wlan0` by design. Connect over Tailscale — `EXPO_PACKAGER_HOSTNAME=<your-tailscale-ip> npx expo start --port 8082`, or enter `exp://<your-tailscale-ip>:8082` manually |
-| Expo Go shows "unsupported SDK" | update Expo Go from the Play Store (needs SDK 57) |
+| Development build can't connect to Metro | Expected on LAN: the NixOS firewall blocks dev ports from `wlan0` by design. Connect over Tailscale — `EXPO_PACKAGER_HOSTNAME=<your-tailscale-ip> npx expo start --dev-client --port 8082`, then connect to the URL printed by Expo |
+| Native Autofill is unavailable | Install and use a development or release build; stock Expo Go does not contain the app's native Autofill service |
 
 ## Repo layout
 
 ```
+.github/workflows/ci.yml  CI: fixtures, unit tests and typecheck
+android/            committed native Android project + AutofillService
 src/lib/sops.ts       SOPS v3 decryptor (age unwrap, AES-GCM, MAC)
 src/lib/age.ts        on-device age keygen + recipient derivation
 src/lib/totp.ts       RFC 6238 TOTP + otpauth:// parsing (pass otp parity)
@@ -165,6 +185,7 @@ src/app/              Expo Router screens: index (vault), setup, entry, settings
 scripts/make-fixtures.sh  sops-CLI fixtures for tests
 scripts/smoke-web.mjs     browser E2E
 scripts/add-mobile-key.sh nixos repo onboarding (recipient + updatekeys)
+test/fixtures/      generated by `npm run fixtures` (gitignored; not committed)
 ```
 
 ## Security notes
