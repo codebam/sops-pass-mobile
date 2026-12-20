@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -9,11 +9,12 @@ import {
   View,
   type StyleProp,
   type TextInputProps,
+  type TextStyle,
   type ViewStyle,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaInsetsContext, SafeAreaView, type Edge, type EdgeInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
-import { colors, radii, space, type as typography } from './theme';
+import { radii, space, touchTarget, useAppTheme } from './theme';
 
 export const CLIPBOARD_CLEAR_MS = 45_000;
 
@@ -71,18 +72,46 @@ export async function copyText(text: string, autoClearMs?: number): Promise<void
   }
 }
 
-const webSafeAreaStyle = {
-  paddingTop: 'env(safe-area-inset-top, 0px)',
-  paddingRight: 'env(safe-area-inset-right, 0px)',
-  paddingLeft: 'env(safe-area-inset-left, 0px)',
-} as unknown as ViewStyle;
+const ZERO_INSETS: EdgeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+const ALL_EDGES: readonly Edge[] = ['top', 'right', 'bottom', 'left'];
+export const SCROLL_SCREEN_EDGES: readonly Edge[] =
+  Platform.OS === 'web' ? ALL_EDGES : ['top', 'right', 'left'];
 
-export function Screen({ children, style }: { children: React.ReactNode; style?: StyleProp<ViewStyle> }) {
+/**
+ * Returns active safe-area insets on native, or zero insets on web where
+ * `SafeAreaProvider` is intentionally omitted in favor of CSS `env()` insets.
+ */
+export function useSafeInsets(): EdgeInsets {
+  const insets = useContext(SafeAreaInsetsContext);
+  return insets ?? ZERO_INSETS;
+}
+
+function getWebSafeAreaStyle(edges: readonly Edge[]): ViewStyle {
+  const edgeSet = new Set(edges);
+  const s: Record<string, string> = {};
+  if (edgeSet.has('top')) s.paddingTop = 'env(safe-area-inset-top, 0px)';
+  if (edgeSet.has('right')) s.paddingRight = 'env(safe-area-inset-right, 0px)';
+  if (edgeSet.has('bottom')) s.paddingBottom = 'env(safe-area-inset-bottom, 0px)';
+  if (edgeSet.has('left')) s.paddingLeft = 'env(safe-area-inset-left, 0px)';
+  return s as unknown as ViewStyle;
+}
+
+export function Screen({
+  children,
+  style,
+  edges = ALL_EDGES,
+}: {
+  children: React.ReactNode;
+  style?: StyleProp<ViewStyle>;
+  edges?: readonly Edge[];
+}) {
+  const theme = useAppTheme();
+  const bgStyle = { backgroundColor: theme.colors.bg };
   if (Platform.OS === 'web') {
-    return <View style={[styles.screen, webSafeAreaStyle, style]}>{children}</View>;
+    return <View style={[styles.screen, bgStyle, getWebSafeAreaStyle(edges), style]}>{children}</View>;
   }
   return (
-    <SafeAreaView style={[styles.screen, style]} edges={['top', 'left', 'right']}>
+    <SafeAreaView style={[styles.screen, bgStyle, style]} edges={edges}>
       {children}
     </SafeAreaView>
   );
@@ -99,38 +128,73 @@ export function Header({
   onBack?: () => void;
   right?: React.ReactNode;
 }) {
+  const theme = useAppTheme();
   return (
     <View style={styles.header}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+      <View style={styles.headerLeading}>
         {onBack ? (
           <Pressable
             onPress={onBack}
-            hitSlop={12}
-            style={styles.backBtn}
+            android_ripple={{ color: theme.colors.ripple, borderless: false }}
+            style={({ pressed }) => [
+              styles.backBtn,
+              pressed && {
+                backgroundColor: theme.colors.surfacePressed,
+                opacity: Platform.OS === 'android' ? 1 : 0.85,
+              },
+            ]}
             accessibilityRole="button"
             accessibilityLabel="Back"
           >
-            <Text style={{ color: colors.accent, fontSize: 17 }}>‹ Back</Text>
+            <Text
+              style={theme.type.navAction}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.fixed}
+            >
+              ‹ Back
+            </Text>
           </Pressable>
         ) : null}
-        <View style={{ flex: 1 }}>
-          <Text style={typography.title} numberOfLines={1} accessibilityRole="header">
+        <View style={styles.headerTitleWrap}>
+          <Text
+            style={theme.type.title}
+            numberOfLines={1}
+            accessibilityRole="header"
+            allowFontScaling
+            maxFontSizeMultiplier={theme.fontScale.fixed}
+          >
             {title}
           </Text>
           {subtitle ? (
-            <Text style={typography.subtitle} numberOfLines={1}>
+            <Text
+              style={theme.type.subtitle}
+              numberOfLines={1}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.control}
+            >
               {subtitle}
             </Text>
           ) : null}
         </View>
       </View>
-      {right}
+      {right ? <View style={styles.headerRight}>{right}</View> : null}
     </View>
   );
 }
 
 export function Card({ children, style }: { children: React.ReactNode; style?: StyleProp<ViewStyle> }) {
-  return <View style={[styles.card, style]}>{children}</View>;
+  const theme = useAppTheme();
+  return (
+    <View
+      style={[
+        styles.card,
+        { backgroundColor: theme.colors.card, borderColor: theme.colors.border },
+        style,
+      ]}
+    >
+      {children}
+    </View>
+  );
 }
 
 export function Button({
@@ -154,29 +218,77 @@ export function Button({
   accessibilityLabel?: string;
   accessibilityHint?: string;
 }) {
-  const bg =
-    kind === 'primary' ? colors.accent : kind === 'danger' ? colors.dangerSoft : kind === 'secondary' ? colors.bgElevated : 'transparent';
-  const fg = kind === 'primary' ? '#0b0e14' : kind === 'danger' ? colors.danger : kind === 'ghost' ? colors.accent : colors.text;
+  const theme = useAppTheme();
+  const { colors } = theme;
+  const isDisabled = !!(disabled || loading);
+
+  const palette =
+    kind === 'primary'
+      ? {
+          bg: colors.accent,
+          pressedBg: colors.accentPressed,
+          fg: colors.onAccent,
+          ripple: colors.rippleOnAccent,
+          borderColor: undefined,
+        }
+      : kind === 'danger'
+        ? {
+            bg: colors.dangerSoft,
+            pressedBg: colors.dangerPressed,
+            fg: colors.danger,
+            ripple: colors.ripple,
+            borderColor: undefined,
+          }
+        : kind === 'secondary'
+          ? {
+              bg: colors.bgElevated,
+              pressedBg: colors.surfacePressed,
+              fg: colors.text,
+              ripple: colors.ripple,
+              borderColor: colors.border,
+            }
+          : {
+              bg: 'transparent',
+              pressedBg: colors.surfacePressed,
+              fg: colors.accent,
+              ripple: colors.ripple,
+              borderColor: colors.borderStrong,
+            };
+
   return (
     <Pressable
       onPress={onPress}
-      disabled={disabled || loading}
+      disabled={isDisabled}
+      android_ripple={{ color: palette.ripple, borderless: false }}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? title}
       accessibilityHint={accessibilityHint}
-      accessibilityState={{ disabled: !!(disabled || loading), busy: !!loading }}
+      accessibilityState={{ disabled: isDisabled, busy: !!loading }}
       style={({ pressed }) => [
         styles.button,
         small && styles.buttonSmall,
-        { backgroundColor: bg, opacity: disabled ? 0.45 : pressed ? 0.8 : 1 },
-        kind === 'ghost' && { borderWidth: 1, borderColor: colors.borderStrong },
+        {
+          backgroundColor: pressed && !isDisabled ? palette.pressedBg : palette.bg,
+          opacity: disabled ? 0.45 : pressed && !isDisabled && Platform.OS !== 'android' ? 0.88 : 1,
+        },
+        palette.borderColor ? { borderWidth: 1, borderColor: palette.borderColor } : null,
         style,
       ]}
     >
       {loading ? (
-        <ActivityIndicator size="small" color={fg} />
+        <ActivityIndicator size="small" color={palette.fg} />
       ) : (
-        <Text style={[styles.buttonText, small && { fontSize: 13 }, { color: fg }]}>{title}</Text>
+        <Text
+          style={[
+            small ? theme.type.buttonSmall : theme.type.button,
+            styles.buttonText,
+            { color: palette.fg },
+          ]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.control}
+        >
+          {title}
+        </Text>
       )}
     </Pressable>
   );
@@ -222,24 +334,158 @@ export function CopyButton({
   );
 }
 
-export function Mono({ children, style, numberOfLines }: { children: React.ReactNode; style?: any; numberOfLines?: number }) {
+export function ListRow({
+  title,
+  subtitle,
+  onPress,
+  disabled,
+  right,
+  accessibilityLabel,
+  accessibilityHint,
+  style,
+}: {
+  title: string;
+  subtitle?: string;
+  onPress: () => void;
+  disabled?: boolean;
+  right?: React.ReactNode;
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useAppTheme();
   return (
-    <Text style={[typography.mono, style]} numberOfLines={numberOfLines} selectable>
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      android_ripple={{ color: theme.colors.ripple, borderless: false }}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? title}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={{ disabled: !!disabled }}
+      style={({ pressed }) => [
+        styles.listRow,
+        { borderBottomColor: theme.colors.border },
+        pressed && !disabled && {
+          backgroundColor: theme.colors.surfacePressed,
+          opacity: Platform.OS === 'android' ? 1 : 0.9,
+        },
+        disabled && { opacity: 0.5 },
+        style,
+      ]}
+    >
+      <View style={styles.listRowBody}>
+        <Text
+          style={theme.type.body}
+          numberOfLines={1}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.content}
+        >
+          {title}
+        </Text>
+        {subtitle ? (
+          <Text
+            style={theme.type.subtitle}
+            numberOfLines={1}
+            allowFontScaling
+            maxFontSizeMultiplier={theme.fontScale.content}
+          >
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+      {right !== undefined ? (
+        right
+      ) : (
+        <Text
+          style={[theme.type.chevron, styles.listRowChevron]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.fixed}
+          accessibilityElementsHidden
+          importantForAccessibility="no"
+        >
+          ›
+        </Text>
+      )}
+    </Pressable>
+  );
+}
+
+export function Mono({
+  children,
+  style,
+  numberOfLines,
+  maxFontSizeMultiplier,
+}: {
+  children: React.ReactNode;
+  style?: StyleProp<TextStyle>;
+  numberOfLines?: number;
+  maxFontSizeMultiplier?: number;
+}) {
+  const theme = useAppTheme();
+  return (
+    <Text
+      style={[theme.type.mono, style]}
+      numberOfLines={numberOfLines}
+      selectable
+      allowFontScaling
+      maxFontSizeMultiplier={maxFontSizeMultiplier ?? theme.fontScale.content}
+    >
       {children}
     </Text>
   );
 }
 
-export function Field({ label, style, accessibilityLabel, ...props }: TextInputProps & { label?: string; style?: StyleProp<ViewStyle> }) {
+export function Field({
+  label,
+  style,
+  accessibilityLabel,
+  onFocus,
+  onBlur,
+  multiline,
+  ...props
+}: TextInputProps & { label?: string; style?: StyleProp<ViewStyle> }) {
+  const theme = useAppTheme();
+  const [focused, setFocused] = useState(false);
+
   return (
-    <View style={[{ marginBottom: space.md }, style]}>
-      {label ? <Text style={[typography.label, { marginBottom: space.xs }]}>{label}</Text> : null}
+    <View style={[styles.fieldWrap, style]}>
+      {label ? (
+        <Text
+          style={[theme.type.label, styles.fieldLabel]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.content}
+        >
+          {label}
+        </Text>
+      ) : null}
       <TextInput
-        placeholderTextColor={colors.faint}
-        style={styles.input}
+        placeholderTextColor={theme.colors.faint}
+        selectionColor={theme.colors.accent}
+        style={[
+          styles.input,
+          theme.type.body,
+          {
+            backgroundColor: theme.colors.bgElevated,
+            borderColor: focused ? theme.colors.accent : theme.colors.border,
+          },
+          multiline && styles.inputMultiline,
+        ]}
         autoCapitalize="none"
         autoCorrect={false}
+        multiline={multiline}
+        textAlignVertical={multiline ? 'top' : 'center'}
+        allowFontScaling
+        maxFontSizeMultiplier={theme.fontScale.control}
         accessibilityLabel={accessibilityLabel ?? label}
+        onFocus={(e) => {
+          setFocused(true);
+          onFocus?.(e);
+        }}
+        onBlur={(e) => {
+          setFocused(false);
+          onBlur?.(e);
+        }}
         {...props}
       />
     </View>
@@ -247,55 +493,128 @@ export function Field({ label, style, accessibilityLabel, ...props }: TextInputP
 }
 
 export function Badge({ text, tone = 'dim' }: { text: string; tone?: 'dim' | 'ok' | 'warn' | 'danger' | 'accent' }) {
+  const theme = useAppTheme();
+  const { colors } = theme;
   const map = {
     dim: { bg: colors.bgElevated, fg: colors.dim },
-    ok: { bg: '#1d2f1d', fg: colors.ok },
-    warn: { bg: '#33291a', fg: colors.warn },
+    ok: { bg: colors.okSoft, fg: colors.ok },
+    warn: { bg: colors.warnSoft, fg: colors.warn },
     danger: { bg: colors.dangerSoft, fg: colors.danger },
     accent: { bg: colors.accentSoft, fg: colors.accent },
   } as const;
   const c = map[tone];
   return (
-    <View style={{ backgroundColor: c.bg, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, alignSelf: 'flex-start' }}>
-      <Text style={{ color: c.fg, fontSize: 11, fontWeight: '600' }}>{text}</Text>
+    <View style={[styles.badge, { backgroundColor: c.bg }]}>
+      <Text
+        style={[theme.type.badge, { color: c.fg }]}
+        allowFontScaling
+        maxFontSizeMultiplier={theme.fontScale.fixed}
+      >
+        {text}
+      </Text>
     </View>
   );
 }
 
-export function Note({ children, tone = 'dim' }: { children: React.ReactNode; tone?: 'dim' | 'warn' | 'danger' }) {
-  const color = tone === 'danger' ? colors.danger : tone === 'warn' ? colors.warn : colors.dim;
-  return <Text style={{ color, fontSize: 13, lineHeight: 19 }}>{children}</Text>;
+export function Note({
+  children,
+  tone = 'dim',
+  style,
+}: {
+  children: React.ReactNode;
+  tone?: 'dim' | 'warn' | 'danger';
+  style?: StyleProp<TextStyle>;
+}) {
+  const theme = useAppTheme();
+  const color =
+    tone === 'danger' ? theme.colors.danger : tone === 'warn' ? theme.colors.warn : theme.colors.dim;
+  return (
+    <Text
+      style={[theme.type.caption, { color }, style]}
+      allowFontScaling
+      maxFontSizeMultiplier={theme.fontScale.content}
+    >
+      {children}
+    </Text>
+  );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.lg, paddingTop: space.sm, paddingBottom: space.md },
-  backBtn: { marginRight: space.md, paddingVertical: 2 },
+  screen: { flex: 1 },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.lg,
+    paddingTop: space.sm,
+    paddingBottom: space.md,
+    minHeight: touchTarget.min + space.md,
+  },
+  headerLeading: { flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0 },
+  headerTitleWrap: { flex: 1, minWidth: 0 },
+  headerRight: { marginLeft: space.sm, flexShrink: 0 },
+  backBtn: {
+    minHeight: touchTarget.min,
+    minWidth: touchTarget.min,
+    justifyContent: 'center',
+    paddingHorizontal: space.xs,
+    marginLeft: -space.xs,
+    marginRight: space.sm,
+    borderRadius: radii.sm,
+    overflow: 'hidden',
+  },
   card: {
-    backgroundColor: colors.card,
     borderRadius: radii.md,
     borderWidth: 1,
-    borderColor: colors.border,
     padding: space.lg,
     marginBottom: space.md,
   },
   button: {
+    minHeight: touchTarget.min,
+    minWidth: touchTarget.min,
     borderRadius: radii.sm,
-    paddingVertical: 11,
+    paddingVertical: space.md,
     paddingHorizontal: space.lg,
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
-  buttonSmall: { paddingVertical: 7, paddingHorizontal: space.md },
-  buttonText: { fontSize: 15, fontWeight: '600' },
-  input: {
-    backgroundColor: colors.bgElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.sm,
-    color: colors.text,
+  buttonSmall: {
+    minHeight: touchTarget.min,
+    minWidth: touchTarget.min,
+    paddingVertical: space.sm,
     paddingHorizontal: space.md,
-    paddingVertical: 10,
-    fontSize: 15,
+  },
+  buttonText: {
+    textAlign: 'center',
+  },
+  listRow: {
+    minHeight: touchTarget.min,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: space.md,
+    paddingHorizontal: space.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderRadius: radii.sm,
+    overflow: 'hidden',
+  },
+  listRowBody: { flex: 1, minWidth: 0 },
+  listRowChevron: { marginLeft: space.sm },
+  fieldWrap: { marginBottom: space.md },
+  fieldLabel: { marginBottom: space.xs },
+  input: {
+    minHeight: touchTarget.min,
+    borderWidth: 1,
+    borderRadius: radii.sm,
+    paddingHorizontal: space.md,
+    paddingVertical: space.md,
+  },
+  inputMultiline: {
+    minHeight: touchTarget.min + space.xl,
+  },
+  badge: {
+    paddingHorizontal: space.sm,
+    paddingVertical: space.xs,
+    borderRadius: radii.pill,
+    alignSelf: 'flex-start',
   },
 });
