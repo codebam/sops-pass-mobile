@@ -4,7 +4,7 @@ Mobile client for [sops-pass](../sops-pass) — browse, search, copy and generat
 codes from the SOPS-encrypted password store in the private `codebam/nixos` repo,
 **decrypted entirely on the phone** with a key generated on the device.
 
-Targets Android (Expo SDK 57) and includes a committed native Autofill service. The full
+Targets Android (Expo SDK 58) and includes a committed native Autofill service. The full
 app requires an Android development build (local or EAS) or a release build; stock Expo
 Go cannot load that native code and is only suitable for JS/TS work that does not
 exercise native Autofill.
