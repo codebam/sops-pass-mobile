@@ -231,8 +231,16 @@ function metaStr(meta: SopsMetadata, field: keyof SopsMetadata): string {
   return typeof v === 'string' ? v : '';
 }
 
+const MAX_META_REGEX_PATTERN_LENGTH = 256;
+const MAX_META_REGEX_PATH_LENGTH = 1024;
+type MetaRegexCache = Map<string, RegExp>;
+
 /** sops shouldBeEncrypted() — suffix/regex rules from metadata (subset needed for a store file). */
 export function shouldBeEncrypted(path: string[], meta: SopsMetadata): boolean {
+  return shouldBeEncryptedWithCache(path, meta, new Map());
+}
+
+function shouldBeEncryptedWithCache(path: string[], meta: SopsMetadata, regexCache: MetaRegexCache): boolean {
   let encrypted = true;
   const unencSuffix = metaStr(meta, 'unencrypted_suffix');
   const encSuffix = metaStr(meta, 'encrypted_suffix');
@@ -257,7 +265,9 @@ export function shouldBeEncrypted(path: string[], meta: SopsMetadata): boolean {
   }
   if (unencRegex) {
     for (const p of path) {
-      if (safeMatch(unencRegex, p, 'unencrypted_regex')) {
+      const match = safeMatch(unencRegex, p, 'unencrypted_regex', regexCache);
+      if (match === null) return true;
+      if (match) {
         encrypted = false;
         break;
       }
@@ -266,7 +276,9 @@ export function shouldBeEncrypted(path: string[], meta: SopsMetadata): boolean {
   if (encRegex) {
     encrypted = false;
     for (const p of path) {
-      if (safeMatch(encRegex, p, 'encrypted_regex')) {
+      const match = safeMatch(encRegex, p, 'encrypted_regex', regexCache);
+      if (match === null) return true;
+      if (match) {
         encrypted = true;
         break;
       }
@@ -285,8 +297,150 @@ function compileMetaRegex(pattern: string, field: string): RegExp {
   }
 }
 
-function safeMatch(pattern: string, s: string, field: string): boolean {
-  return compileMetaRegex(pattern, field).test(s);
+function cachedMetaRegex(pattern: string, field: string, cache: MetaRegexCache): RegExp {
+  const cached = cache.get(pattern);
+  if (cached) return cached;
+  const compiled = compileMetaRegex(pattern, field);
+  cache.set(pattern, compiled);
+  return compiled;
+}
+
+interface RegexGroupState {
+  hasVariableRepetition: boolean;
+  hasAlternation: boolean;
+}
+
+interface RegexQuantifier {
+  end: number;
+  variable: boolean;
+  repeated: boolean;
+}
+
+function regexQuantifierAt(pattern: string, index: number): RegexQuantifier | null {
+  const c = pattern[index];
+  if (c === '?') return { end: index, variable: true, repeated: false };
+  if (c === '+' || c === '*') return { end: index, variable: true, repeated: true };
+  if (c !== '{') return null;
+
+  let i = index + 1;
+  const minStart = i;
+  while (i < pattern.length && pattern[i] >= '0' && pattern[i] <= '9') i++;
+  if (i === minStart) return null;
+  const min = Number(pattern.slice(minStart, i));
+  if (pattern[i] === '}') return { end: i, variable: false, repeated: min > 1 };
+  if (pattern[i] !== ',') return null;
+
+  i++;
+  if (pattern[i] === '}') return { end: i, variable: true, repeated: true };
+  const maxStart = i;
+  while (i < pattern.length && pattern[i] >= '0' && pattern[i] <= '9') i++;
+  if (i === maxStart || pattern[i] !== '}') return null;
+  const max = Number(pattern.slice(maxStart, i));
+  return { end: i, variable: min !== max, repeated: max > 1 };
+}
+
+/**
+ * Native JS regexes cannot be interrupted on Hermes. Conservatively reject repeated groups with
+ * nested variable repetition or alternation before they can trigger exponential backtracking.
+ */
+function hasPathologicalRepetition(pattern: string): boolean {
+  const stack: RegexGroupState[] = [{ hasVariableRepetition: false, hasAlternation: false }];
+  let inCharacterClass = false;
+  let escaped = false;
+  let lastClosedGroup: RegexGroupState | null = null;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (escaped) {
+      escaped = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (c === '\\') {
+      escaped = true;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (c === ']') inCharacterClass = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (c === '[') {
+      inCharacterClass = true;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (c === '(') {
+      stack.push({ hasVariableRepetition: false, hasAlternation: false });
+      lastClosedGroup = null;
+      continue;
+    }
+    if (c === ')') {
+      if (stack.length > 1) {
+        const closed = stack.pop()!;
+        const parent = stack[stack.length - 1];
+        parent.hasVariableRepetition ||= closed.hasVariableRepetition;
+        parent.hasAlternation ||= closed.hasAlternation;
+        lastClosedGroup = closed;
+      } else {
+        lastClosedGroup = null;
+      }
+      continue;
+    }
+    if (c === '|') {
+      stack[stack.length - 1].hasAlternation = true;
+      lastClosedGroup = null;
+      continue;
+    }
+    // A leading '?' is group syntax (?:, ?=, ?!, ?<name>, ...), not a quantifier.
+    if (c === '?' && pattern[i - 1] === '(') {
+      lastClosedGroup = null;
+      continue;
+    }
+
+    const quantifier = regexQuantifierAt(pattern, i);
+    if (quantifier) {
+      if (
+        quantifier.repeated &&
+        lastClosedGroup &&
+        (lastClosedGroup.hasVariableRepetition || lastClosedGroup.hasAlternation)
+      ) {
+        return true;
+      }
+      if (quantifier.variable) stack[stack.length - 1].hasVariableRepetition = true;
+      i = quantifier.end;
+    }
+    lastClosedGroup = null;
+  }
+  return false;
+}
+
+/** Returns null for an unsafe/uncompilable input so callers can fail closed to encryption. */
+function safeMatch(pattern: string, s: string, field: string, cache: MetaRegexCache): boolean | null {
+  if (
+    pattern.length > MAX_META_REGEX_PATTERN_LENGTH ||
+    s.length > MAX_META_REGEX_PATH_LENGTH ||
+    hasPathologicalRepetition(pattern)
+  ) {
+    return null;
+  }
+  try {
+    return cachedMetaRegex(pattern, field, cache).test(s);
+  } catch {
+    return null;
+  }
+}
+
+function compileWalkMetaRegexes(meta: SopsMetadata): MetaRegexCache {
+  const cache: MetaRegexCache = new Map();
+  for (const field of ['unencrypted_regex', 'encrypted_regex'] as const) {
+    const pattern = metaStr(meta, field);
+    if (pattern && pattern.length <= MAX_META_REGEX_PATTERN_LENGTH && !hasPathologicalRepetition(pattern)) {
+      cachedMetaRegex(pattern, field, cache);
+    }
+  }
+  return cache;
 }
 
 /** Format a finite JS number without scientific notation, matching Go's strconv.FormatFloat(n, 'f', -1, 64). */
@@ -343,6 +497,7 @@ export function normalizeRfc3339(s: string): string {
 interface WalkCtx {
   dataKey: Uint8Array;
   meta: SopsMetadata;
+  regexCache: MetaRegexCache;
   macHash: ReturnType<typeof sha512.create>;
   macOnlyEncrypted: boolean;
 }
@@ -362,7 +517,7 @@ function walkValue(v: unknown, path: string[], ctx: WalkCtx): unknown {
     return null;
   }
 
-  const encrypted = shouldBeEncrypted(path, ctx.meta);
+  const encrypted = shouldBeEncryptedWithCache(path, ctx.meta, ctx.regexCache);
   let out: unknown = v;
   let rawMacBytes: Uint8Array | undefined;
   if (encrypted) {
@@ -474,10 +629,7 @@ export async function decryptSopsYaml(
   const metadata = toPlain(rawMeta) as SopsMetadata;
 
   // Fail closed on invalid metadata regexes even on empty documents.
-  const unencRegex = metaStr(metadata, 'unencrypted_regex');
-  if (unencRegex) compileMetaRegex(unencRegex, 'unencrypted_regex');
-  const encRegex = metaStr(metadata, 'encrypted_regex');
-  if (encRegex) compileMetaRegex(encRegex, 'encrypted_regex');
+  const regexCache = compileWalkMetaRegexes(metadata);
 
   // Fail closed before unwrapping or decrypting any value if sops.mac is missing/empty/non-string.
   const storedMac = metadata.mac;
@@ -504,6 +656,7 @@ export async function decryptSopsYaml(
     const ctx: WalkCtx = {
       dataKey,
       meta: metadata,
+      regexCache,
       macHash: sha512.create(),
       macOnlyEncrypted: metadata.mac_only_encrypted === true,
     };
@@ -622,7 +775,7 @@ function walkEncryptValue(v: unknown, path: string[], ctx: WalkCtx): unknown {
     return out;
   }
 
-  const encrypted = shouldBeEncrypted(path, ctx.meta);
+  const encrypted = shouldBeEncryptedWithCache(path, ctx.meta, ctx.regexCache);
   if (!ctx.macOnlyEncrypted || encrypted) {
     ctx.macHash.update(toMacBytes(v));
   }
@@ -672,10 +825,7 @@ export async function encryptSopsYaml(
   }
 
   // Fail closed on invalid metadata regexes before generating keys or encrypting.
-  const unencRegex = metaStr(metadata, 'unencrypted_regex');
-  if (unencRegex) compileMetaRegex(unencRegex, 'unencrypted_regex');
-  const encRegex = metaStr(metadata, 'encrypted_regex');
-  if (encRegex) compileMetaRegex(encRegex, 'encrypted_regex');
+  const regexCache = compileWalkMetaRegexes(metadata);
 
   const { recipients, useKeyGroups } = extractRecipients(metadata);
 
@@ -692,6 +842,7 @@ export async function encryptSopsYaml(
     const ctx: WalkCtx = {
       dataKey,
       meta: metadata,
+      regexCache,
       macHash: sha512.create(),
       macOnlyEncrypted: metadata.mac_only_encrypted === true,
     };

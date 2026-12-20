@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -214,14 +214,52 @@ describe('sops v3 decryptor', () => {
     }
   });
 
-  it('throws SopsFormatError on invalid unencrypted_regex or encrypted_regex (SPM-20)', async () => {
-    expect(() => shouldBeEncrypted(['foo'], { unencrypted_regex: '[invalid' })).toThrow(SopsFormatError);
-    expect(() => shouldBeEncrypted(['foo'], { encrypted_regex: '(unclosed' })).toThrow(SopsFormatError);
+  it('fails closed on invalid unencrypted_regex or encrypted_regex (SPM-20)', async () => {
+    expect(shouldBeEncrypted(['foo'], { unencrypted_regex: '[invalid' })).toBe(true);
+    expect(shouldBeEncrypted(['foo'], { encrypted_regex: '(unclosed' })).toBe(true);
 
     for (const field of ['unencrypted_regex', 'encrypted_regex'] as const) {
       const doc = parseYaml(ENC) as Record<string, unknown>;
       (doc.sops as Record<string, unknown>)[field] = '[invalid';
       await expect(decryptSopsYaml(stringifyYaml(doc), ID_B)).rejects.toBeInstanceOf(SopsFormatError);
+    }
+  });
+
+  it('preserves legitimate unencrypted_regex and encrypted_regex matching', () => {
+    expect(shouldBeEncrypted(['public_key'], { unencrypted_regex: '_key$' })).toBe(false);
+    expect(shouldBeEncrypted(['private'], { unencrypted_regex: '_key$' })).toBe(true);
+    expect(shouldBeEncrypted(['private_secret'], { encrypted_regex: '_secret$' })).toBe(true);
+    expect(shouldBeEncrypted(['public'], { encrypted_regex: '_secret$' })).toBe(false);
+  });
+
+  it.each(['unencrypted_regex', 'encrypted_regex'] as const)('fails closed on oversized %s patterns and paths', (field) => {
+    expect(shouldBeEncrypted(['a'], { [field]: 'a'.repeat(257) })).toBe(true);
+    expect(shouldBeEncrypted(['a'.repeat(1025)], { [field]: 'a$' })).toBe(true);
+  });
+
+  it('rejects catastrophic nested-quantifier regexes promptly and still encrypts', () => {
+    const started = Date.now();
+    expect(
+      shouldBeEncrypted(['a'.repeat(26) + '!'], {
+        unencrypted_regex: '(a+)+$',
+      }),
+    ).toBe(true);
+    // This is deliberately generous: the old implementation takes seconds here and grows exponentially.
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 15_000);
+
+  it('compiles each distinct metadata regex once per vault walk', async () => {
+    const pattern = '^does-not-match-any-leaf$';
+    const doc = parseYaml(ENC) as Record<string, unknown>;
+    (doc.sops as Record<string, unknown>).unencrypted_regex = pattern;
+    const regExpSpy = vi.spyOn(globalThis, 'RegExp');
+    try {
+      const res = await decryptSopsYaml(stringifyYaml(doc), ID_B);
+      expect(res.data).toEqual(EXPECTED);
+      expect(res.macVerified).toBe(true);
+      expect(regExpSpy.mock.calls.filter(([candidate]) => candidate === pattern)).toHaveLength(1);
+    } finally {
+      regExpSpy.mockRestore();
     }
   });
 });
