@@ -36,6 +36,7 @@ Docs: https://docs.expo.dev/eas/index.md
 
 ## Rules
 
-- If `ios/` and `android/` directories do not exist, they are generated (Continuous Native Generation). Never create or edit them by hand — configure native behavior in `app.json` and config plugins.
+- If `ios/` does not exist, it is generated (Continuous Native Generation). Never create or edit it by hand — configure iOS native behavior in `app.json` and config plugins.
+- `android/` is committed and hand-maintained: it contains the native Autofill implementation and supports self-contained release builds. Do not discard or regenerate over its local changes; `.gitignore` excludes its build outputs and machine-local files, not the project sources.
 - Expo Go only includes its bundled native modules. After adding a library with native code, the app needs a development build: `npx expo run:ios|android` locally, or `eas build --profile development`.
 - Prefer recommended Expo modules over third-party libraries, and check your available skills before adding dependencies. Docs: https://docs.expo.dev/versions/latest/index.md
