@@ -14,12 +14,58 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import { colors, radii, space, type as typography } from './theme';
 
-/** Copy to clipboard; optionally wipe the clipboard again after `autoClearMs`. */
+export const CLIPBOARD_CLEAR_MS = 45_000;
+
+let clipboardClearTimer: ReturnType<typeof setTimeout> | null = null;
+let lastCopiedValue: string | null = null;
+let clipboardGeneration = 0;
+
+function cancelClipboardTimer(): void {
+  if (clipboardClearTimer !== null) {
+    clearTimeout(clipboardClearTimer);
+    clipboardClearTimer = null;
+  }
+}
+
+/** Clear the clipboard immediately if it still holds the last secret copied via `copyText`. */
+export async function clearCopiedSecret(): Promise<void> {
+  cancelClipboardTimer();
+  const expected = lastCopiedValue;
+  const gen = ++clipboardGeneration;
+  lastCopiedValue = null;
+  if (expected === null) return;
+  try {
+    const current = await Clipboard.getStringAsync();
+    if (gen === clipboardGeneration && current === expected) {
+      await Clipboard.setStringAsync('');
+    }
+  } catch {
+    /* ignore clipboard read/write failures */
+  }
+}
+
+/** Copy to clipboard; optionally wipe the clipboard again after `autoClearMs` if unchanged. */
 export async function copyText(text: string, autoClearMs?: number): Promise<void> {
+  cancelClipboardTimer();
+  const gen = ++clipboardGeneration;
+  lastCopiedValue = null;
   await Clipboard.setStringAsync(text);
+  if (gen !== clipboardGeneration) return;
   if (autoClearMs && autoClearMs > 0) {
-    setTimeout(() => {
-      Clipboard.setStringAsync('').catch(() => {});
+    lastCopiedValue = text;
+    clipboardClearTimer = setTimeout(() => {
+      clipboardClearTimer = null;
+      const expected = lastCopiedValue;
+      const timerGen = clipboardGeneration;
+      lastCopiedValue = null;
+      if (expected === null) return;
+      Clipboard.getStringAsync()
+        .then((current) => {
+          if (timerGen === clipboardGeneration && current === expected) {
+            return Clipboard.setStringAsync('');
+          }
+        })
+        .catch(() => {});
     }, autoClearMs);
   }
 }
@@ -47,12 +93,18 @@ export function Header({
     <View style={styles.header}>
       <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
         {onBack ? (
-          <Pressable onPress={onBack} hitSlop={12} style={styles.backBtn}>
+          <Pressable
+            onPress={onBack}
+            hitSlop={12}
+            style={styles.backBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+          >
             <Text style={{ color: colors.accent, fontSize: 17 }}>‹ Back</Text>
           </Pressable>
         ) : null}
         <View style={{ flex: 1 }}>
-          <Text style={typography.title} numberOfLines={1}>
+          <Text style={typography.title} numberOfLines={1} accessibilityRole="header">
             {title}
           </Text>
           {subtitle ? (
@@ -79,6 +131,8 @@ export function Button({
   loading,
   small,
   style,
+  accessibilityLabel,
+  accessibilityHint,
 }: {
   title: string;
   onPress: () => void;
@@ -87,6 +141,8 @@ export function Button({
   loading?: boolean;
   small?: boolean;
   style?: StyleProp<ViewStyle>;
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
 }) {
   const bg =
     kind === 'primary' ? colors.accent : kind === 'danger' ? colors.dangerSoft : kind === 'secondary' ? colors.bgElevated : 'transparent';
@@ -95,6 +151,10 @@ export function Button({
     <Pressable
       onPress={onPress}
       disabled={disabled || loading}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? title}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={{ disabled: !!(disabled || loading), busy: !!loading }}
       style={({ pressed }) => [
         styles.button,
         small && styles.buttonSmall,
@@ -119,6 +179,7 @@ export function CopyButton({
   small,
   style,
   kind = 'primary',
+  accessibilityLabel,
 }: {
   value: string;
   label?: string;
@@ -126,6 +187,7 @@ export function CopyButton({
   small?: boolean;
   style?: StyleProp<ViewStyle>;
   kind?: 'primary' | 'secondary' | 'ghost' | 'danger';
+  accessibilityLabel?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -141,6 +203,7 @@ export function CopyButton({
   return (
     <Button
       title={copied ? 'Copied ✓' : label}
+      accessibilityLabel={accessibilityLabel ?? (copied ? 'Copied' : label)}
       onPress={onPress}
       kind={copied ? 'secondary' : kind}
       small={small}
@@ -157,7 +220,7 @@ export function Mono({ children, style, numberOfLines }: { children: React.React
   );
 }
 
-export function Field({ label, style, ...props }: TextInputProps & { label?: string; style?: StyleProp<ViewStyle> }) {
+export function Field({ label, style, accessibilityLabel, ...props }: TextInputProps & { label?: string; style?: StyleProp<ViewStyle> }) {
   return (
     <View style={[{ marginBottom: space.md }, style]}>
       {label ? <Text style={[typography.label, { marginBottom: space.xs }]}>{label}</Text> : null}
@@ -166,6 +229,7 @@ export function Field({ label, style, ...props }: TextInputProps & { label?: str
         style={styles.input}
         autoCapitalize="none"
         autoCorrect={false}
+        accessibilityLabel={accessibilityLabel ?? label}
         {...props}
       />
     </View>
