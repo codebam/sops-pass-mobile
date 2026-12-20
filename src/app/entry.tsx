@@ -3,13 +3,28 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AppState, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useApp } from '../state/AppContext';
 import { findOtpauthUri, parseOtpauth, totp, type OtpauthParams, type TotpResult } from '../lib/totp';
-import { Badge, Button, Card, clearCopiedSecret, CLIPBOARD_CLEAR_MS, CopyButton, Header, Mono, Note, Screen } from '../ui/kit';
-import { colors, radii, space, type as typography } from '../ui/theme';
+import {
+  Badge,
+  Button,
+  Card,
+  clearCopiedSecret,
+  CLIPBOARD_CLEAR_MS,
+  CopyButton,
+  Header,
+  Mono,
+  Note,
+  Screen,
+  SCROLL_SCREEN_EDGES,
+  useSafeInsets,
+} from '../ui/kit';
+import { radii, space, touchTarget, useAppTheme } from '../ui/theme';
 
 export default function EntryScreen() {
   const params = useLocalSearchParams<{ path?: string }>();
   const router = useRouter();
   const app = useApp();
+  const theme = useAppTheme();
+  const insets = useSafeInsets();
   const fullPath = typeof params.path === 'string' ? params.path : '';
 
   const entry = useMemo(() => app.vault?.entries.find((e) => e.path === fullPath), [app.vault, fullPath]);
@@ -67,10 +82,10 @@ export default function EntryScreen() {
     return (
       <Screen>
         <Header title="Not found" onBack={() => router.back()} />
-        <View style={{ padding: space.lg }}>
+        <View style={styles.notFoundWrap}>
           <Card>
             <Note>This entry isn't in the current vault snapshot. Sync first, then try again.</Note>
-            <Button title="Sync now" onPress={() => void app.refresh()} small style={{ marginTop: space.md }} />
+            <Button title="Sync now" onPress={() => void app.refresh()} small style={styles.topGapMd} />
           </Card>
         </View>
       </Screen>
@@ -83,52 +98,100 @@ export default function EntryScreen() {
   const firstLineTrimmed = firstLine.trim();
   const hasPasswordLine =
     firstLineTrimmed.length > 0 && !firstLineTrimmed.toLowerCase().startsWith('otpauth://');
+  const scrollBottomPadding = Math.max(space.xxl, insets.bottom + space.lg);
 
   return (
-    <Screen>
+    <Screen edges={SCROLL_SCREEN_EDGES}>
       <Header title={entry.path} subtitle={isMultiline ? 'multiline entry' : undefined} onBack={() => router.back()} />
-      <ScrollView contentContainerStyle={{ padding: space.lg, paddingTop: 0 }}>
+      <ScrollView contentContainerStyle={[styles.scrollContent, { paddingBottom: scrollBottomPadding }]}>
         {otpError ? (
-          <Card style={{ borderColor: colors.danger }}>
-            <Text style={[typography.label, { color: colors.danger, marginBottom: space.xs }]}>One-time code</Text>
+          <Card style={{ borderColor: theme.colors.danger }}>
+            <Text
+              style={[theme.type.label, { color: theme.colors.danger, marginBottom: space.xs }]}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.content}
+            >
+              One-time code
+            </Text>
             <Note tone="danger">{otpError}</Note>
           </Card>
         ) : totpRes && otp ? (
-          <Card style={{ alignItems: 'center' }}>
-            <Text style={typography.label}>One-time code {otp.issuer ? `· ${otp.issuer}` : ''}</Text>
+          <Card style={styles.otpCard}>
             <Text
-              style={styles.otp}
+              style={theme.type.label}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.content}
+            >
+              One-time code {otp.issuer ? `· ${otp.issuer}` : ''}
+            </Text>
+            <Text
+              style={[theme.type.otp, styles.otpCode]}
               accessibilityLabel={`One-time code ${totpRes.code.split('').join(' ')}`}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.fixed}
+              numberOfLines={1}
+              adjustsFontSizeToFit
             >
               {totpRes.code.slice(0, Math.ceil(totpRes.digits / 2)) + ' ' + totpRes.code.slice(Math.ceil(totpRes.digits / 2))}
             </Text>
             <View
-              style={styles.progressTrack}
+              style={[styles.progressTrack, { backgroundColor: theme.colors.bgElevated }]}
               accessibilityRole="progressbar"
               accessibilityValue={{ min: 0, max: totpRes.period, now: totpRes.secondsRemaining }}
             >
-              <View style={[styles.progressFill, { width: `${(totpRes.secondsRemaining / totpRes.period) * 100}%` }]} />
+              <View
+                style={[
+                  styles.progressFill,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    width: `${(totpRes.secondsRemaining / totpRes.period) * 100}%`,
+                  },
+                ]}
+              />
             </View>
-            <Text style={{ ...typography.subtitle, marginTop: space.sm }}>expires in {totpRes.secondsRemaining}s</Text>
-            <CopyButton value={totpRes.code} label="Copy code" autoClearMs={autoClear} small style={{ marginTop: space.md }} />
+            <Text
+              style={[theme.type.subtitle, styles.otpExpiry]}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.content}
+            >
+              expires in {totpRes.secondsRemaining}s
+            </Text>
+            <CopyButton value={totpRes.code} label="Copy code" autoClearMs={autoClear} small style={styles.topGapMd} />
           </Card>
         ) : null}
 
         <Card>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: space.md }}>
-            <Text style={typography.label}>Password</Text>
+          <View style={styles.passwordHeader}>
+            <Text
+              style={theme.type.label}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.content}
+            >
+              Password
+            </Text>
             {isMultiline ? <Badge text="multiline" tone="accent" /> : null}
           </View>
-          <View style={styles.valueBox}>
+          <View
+            style={[
+              styles.valueBox,
+              { backgroundColor: theme.colors.bgElevated, borderColor: theme.colors.border },
+            ]}
+          >
             {revealed ? (
               <Mono>{entry.value}</Mono>
             ) : (
-              <Text style={{ ...typography.mono, letterSpacing: 1 }} accessibilityLabel="Hidden password">
+              <Text
+                style={[theme.type.mono, styles.masked]}
+                accessibilityLabel="Hidden password"
+                allowFontScaling
+                maxFontSizeMultiplier={theme.fontScale.fixed}
+                numberOfLines={1}
+              >
                 {masked}
               </Text>
             )}
           </View>
-          <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.md, flexWrap: 'wrap', alignItems: 'center' }}>
+          <View style={styles.actionRow}>
             <Button
               title={revealed ? 'Hide' : 'Reveal'}
               kind="secondary"
@@ -148,15 +211,25 @@ export default function EntryScreen() {
             )}
           </View>
           {app.settings.autoClearClipboard ? (
-            <Text style={{ ...typography.subtitle, marginTop: space.sm, fontSize: 12 }}>
+            <Text
+              style={[theme.type.captionSmall, styles.topGapSm]}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.content}
+            >
               Clipboard is cleared automatically 45s after copying.
             </Text>
           ) : null}
         </Card>
 
         <Card>
-          <Text style={typography.label}>Entry</Text>
-          <View style={{ marginTop: space.sm, gap: space.xs }}>
+          <Text
+            style={theme.type.label}
+            allowFontScaling
+            maxFontSizeMultiplier={theme.fontScale.content}
+          >
+            Entry
+          </Text>
+          <View style={styles.entryMeta}>
             <Mono numberOfLines={2}>{entry.path}</Mono>
             <CopyButton value={entry.path} label="Copy path" kind="ghost" small />
           </View>
@@ -167,30 +240,51 @@ export default function EntryScreen() {
 }
 
 const styles = StyleSheet.create({
-  otp: {
-    fontFamily: typography.mono.fontFamily,
-    fontSize: 34,
-    fontWeight: '700',
-    color: colors.text,
-    marginVertical: space.sm,
-    letterSpacing: 2,
+  notFoundWrap: { padding: space.lg },
+  scrollContent: {
+    paddingHorizontal: space.lg,
+    paddingTop: 0,
+  },
+  otpCard: { alignItems: 'center' },
+  otpCode: { marginVertical: space.sm, width: '100%', textAlign: 'center' },
+  otpExpiry: {
+    marginTop: space.sm,
+    fontVariant: ['tabular-nums'],
   },
   progressTrack: {
-    height: 4,
+    height: space.xs,
     width: '100%',
-    backgroundColor: colors.bgElevated,
-    borderRadius: 999,
+    borderRadius: radii.pill,
     overflow: 'hidden',
     marginTop: space.xs,
   },
-  progressFill: { height: 4, backgroundColor: colors.accent },
+  progressFill: { height: space.xs },
+  passwordHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: space.md,
+  },
   valueBox: {
-    backgroundColor: colors.bgElevated,
     borderRadius: radii.sm,
     borderWidth: 1,
-    borderColor: colors.border,
     padding: space.md,
-    minHeight: 52,
+    minHeight: touchTarget.min + space.xs,
     justifyContent: 'center',
   },
+  masked: { letterSpacing: 1 },
+  actionRow: {
+    flexDirection: 'row',
+    gap: space.sm,
+    marginTop: space.md,
+    flexWrap: 'wrap',
+    alignItems: 'center',
+  },
+  entryMeta: {
+    marginTop: space.sm,
+    gap: space.sm,
+    alignItems: 'flex-start',
+  },
+  topGapSm: { marginTop: space.sm },
+  topGapMd: { marginTop: space.md },
 });

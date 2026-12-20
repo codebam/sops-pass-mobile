@@ -1,9 +1,9 @@
 import { Redirect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
+import { FlatList, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useApp } from '../state/AppContext';
-import { Badge, Button, Card, Header, Note, Screen } from '../ui/kit';
-import { colors, radii, space, type as typography } from '../ui/theme';
+import { Badge, Button, Card, Header, ListRow, Note, Screen, SCROLL_SCREEN_EDGES, useSafeInsets } from '../ui/kit';
+import { radii, space, touchTarget, useAppTheme } from '../ui/theme';
 
 function timeAgo(ts: number): string {
   const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -18,7 +18,10 @@ function timeAgo(ts: number): string {
 export default function VaultScreen() {
   const app = useApp();
   const router = useRouter();
+  const theme = useAppTheme();
+  const insets = useSafeInsets();
   const [q, setQ] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
 
   useEffect(() => {
     if (app.ready && app.identity && !app.locked) void app.refresh();
@@ -36,7 +39,13 @@ export default function VaultScreen() {
       <Screen>
         <Header title="sops-pass" />
         <View style={styles.center}>
-          <Text style={typography.subtitle}>Loading…</Text>
+          <Text
+            style={theme.type.subtitle}
+            allowFontScaling
+            maxFontSizeMultiplier={theme.fontScale.content}
+          >
+            Loading…
+          </Text>
         </View>
       </Screen>
     );
@@ -59,25 +68,49 @@ export default function VaultScreen() {
       ? 'syncing…'
       : 'no data yet';
 
+  const listBottomPadding = vault?.fromCache
+    ? space.lg
+    : Math.max(space.xxl, insets.bottom + space.lg);
+  const footerBottomPadding = Math.max(space.sm, insets.bottom + space.xs);
+
   return (
-    <Screen>
+    <Screen edges={vault ? SCROLL_SCREEN_EDGES : undefined}>
       <Header
         title="sops-pass"
         subtitle={subtitle}
         right={
-          <View style={{ flexDirection: 'row', gap: space.sm }}>
-            <Button title={app.syncing ? '…' : 'Sync'} onPress={() => void app.refresh()} small loading={app.syncing} kind="secondary" />
-            <Button title="⚙" onPress={() => router.push('/settings')} small kind="ghost" />
+          <View style={styles.headerActions}>
+            <Button
+              title={app.syncing ? '…' : 'Sync'}
+              accessibilityLabel={app.syncing ? 'Syncing' : 'Sync'}
+              onPress={() => void app.refresh()}
+              small
+              loading={app.syncing}
+              kind="secondary"
+            />
+            <Button
+              title="⚙"
+              accessibilityLabel="Settings"
+              onPress={() => router.push('/settings')}
+              small
+              kind="ghost"
+            />
           </View>
         }
       />
 
       {app.syncError ? (
-        <View style={{ paddingHorizontal: space.lg, paddingBottom: space.sm }}>
-          <Card style={{ borderColor: colors.danger, marginBottom: space.sm }}>
-            <Text style={{ color: colors.danger, fontWeight: '600', marginBottom: space.xs }}>Sync failed</Text>
+        <View style={styles.bannerWrap}>
+          <Card style={[styles.errorCard, { borderColor: theme.colors.danger }]}>
+            <Text
+              style={[theme.type.sectionTitle, { color: theme.colors.danger, marginBottom: space.xs }]}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.content}
+            >
+              Sync failed
+            </Text>
             <Note tone="dim">{app.syncError}</Note>
-            <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.md }}>
+            <View style={styles.actionRow}>
               <Button title="Retry" onPress={() => void app.refresh()} small kind="secondary" />
               <Button title="Settings" onPress={() => router.push('/settings')} small kind="ghost" />
             </View>
@@ -86,14 +119,20 @@ export default function VaultScreen() {
       ) : null}
 
       {!vault && !app.syncing ? (
-        <View style={{ paddingHorizontal: space.lg }}>
+        <View style={styles.emptyWrap}>
           <Card>
-            <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>No vault yet</Text>
+            <Text
+              style={[theme.type.sectionTitle, styles.cardHeading]}
+              allowFontScaling
+              maxFontSizeMultiplier={theme.fontScale.content}
+            >
+              No vault yet
+            </Text>
             <Note>
               The encrypted store is pulled from GitHub, decrypted on this device, and cached offline. Make sure this
               device's key was added with `sops updatekeys` first, then sync.
             </Note>
-            <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.md }}>
+            <View style={styles.actionRow}>
               <Button title="Sync now" onPress={() => void app.refresh()} small />
               <Button title="Settings" onPress={() => router.push('/settings')} small kind="ghost" />
             </View>
@@ -103,47 +142,56 @@ export default function VaultScreen() {
 
       {vault ? (
         <>
-          <View style={{ paddingHorizontal: space.lg, paddingBottom: space.sm }}>
-            <View style={styles.searchBar}>
-              <Text style={{ color: colors.faint, fontSize: 16 }}>⌕</Text>
-              <SearchInput value={q} onChange={setQ} />
+          <View style={styles.searchWrap}>
+            <View
+              style={[
+                styles.searchBar,
+                {
+                  backgroundColor: theme.colors.bgElevated,
+                  borderColor: searchFocused ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Text
+                style={[theme.type.body, { color: theme.colors.faint }]}
+                allowFontScaling
+                maxFontSizeMultiplier={theme.fontScale.fixed}
+                accessibilityElementsHidden
+                importantForAccessibility="no"
+              >
+                ⌕
+              </Text>
+              <SearchInput value={q} onChange={setQ} onFocusChange={setSearchFocused} />
             </View>
           </View>
           <FlatList
             data={entries}
             keyExtractor={(item) => item.path}
-            contentContainerStyle={{ flexGrow: 1, paddingHorizontal: space.lg, paddingBottom: space.xxl }}
+            contentContainerStyle={[styles.listContent, { paddingBottom: listBottomPadding }]}
             keyboardShouldPersistTaps="handled"
             refreshControl={
               <RefreshControl
                 refreshing={app.syncing}
                 onRefresh={() => void app.refresh()}
-                tintColor={colors.accent}
-                colors={[colors.accent]}
-                progressBackgroundColor={colors.bgElevated}
+                tintColor={theme.colors.accent}
+                colors={[theme.colors.accent]}
+                progressBackgroundColor={theme.colors.bgElevated}
               />
             }
             renderItem={({ item }) => (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={item.path}
-                style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.bgElevated }]}
+              <ListRow
+                title={item.path}
                 onPress={() => router.push({ pathname: '/entry', params: { path: item.path } })}
-              >
-                <Text style={styles.rowPath} numberOfLines={1}>
-                  {item.path}
-                </Text>
-                <Text style={styles.chev}>›</Text>
-              </Pressable>
+              />
             )}
             ListEmptyComponent={
-              <View style={{ paddingTop: space.xl }}>
+              <View style={styles.emptySearch}>
                 <Note>No entries match "{q}".</Note>
               </View>
             }
           />
           {vault.fromCache ? (
-            <View style={{ paddingHorizontal: space.lg, paddingBottom: space.sm, flexDirection: 'row', gap: space.sm }}>
+            <View style={[styles.cacheFooter, { paddingBottom: footerBottomPadding }]}>
               <Badge text="offline cache — pull to sync" tone="warn" />
             </View>
           ) : null}
@@ -153,23 +201,38 @@ export default function VaultScreen() {
   );
 }
 
-function SearchInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function SearchInput({
+  value,
+  onChange,
+  onFocusChange,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  onFocusChange: (focused: boolean) => void;
+}) {
+  const theme = useAppTheme();
   return (
     <TextInput
       value={value}
       onChangeText={onChange}
       placeholder="search entries…"
-      placeholderTextColor={colors.faint}
+      placeholderTextColor={theme.colors.faint}
+      selectionColor={theme.colors.accent}
       accessibilityLabel="Search vault entries"
-      style={{ flex: 1, color: colors.text, fontSize: 15, paddingVertical: 9 }}
+      style={[styles.searchInput, theme.type.body]}
       autoCapitalize="none"
       autoCorrect={false}
+      allowFontScaling
+      maxFontSizeMultiplier={theme.fontScale.control}
+      onFocus={() => onFocusChange(true)}
+      onBlur={() => onFocusChange(false)}
     />
   );
 }
 
 function LockScreen() {
   const app = useApp();
+  const theme = useAppTheme();
   const [unlocking, setUnlocking] = useState(false);
   const inFlightRef = useRef(false);
   const attemptedRef = useRef(false);
@@ -194,38 +257,86 @@ function LockScreen() {
 
   return (
     <Screen>
-      <View style={styles.center}>
-        <Text style={{ fontSize: 42, marginBottom: space.md }}>🔒</Text>
-        <Text style={{ ...typography.title, marginBottom: space.xs }}>Locked</Text>
-        <Text style={{ ...typography.subtitle, marginBottom: space.xl, textAlign: 'center', paddingHorizontal: space.xl }}>
+      <ScrollView contentContainerStyle={styles.lockScroll} keyboardShouldPersistTaps="handled">
+        <Text
+          style={[theme.type.heroIcon, styles.lockIcon]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.fixed}
+          accessibilityElementsHidden
+          importantForAccessibility="no"
+        >
+          🔒
+        </Text>
+        <Text
+          style={[theme.type.title, styles.lockTitle]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.control}
+        >
+          Locked
+        </Text>
+        <Text
+          style={[theme.type.subtitle, styles.lockSubtitle]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.content}
+        >
           Unlock to view your password store.
         </Text>
         <Button title="Unlock" onPress={() => void doUnlock()} loading={unlocking} disabled={unlocking} />
-      </View>
+      </ScrollView>
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingBottom: 80 },
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.xl,
+  },
+  lockScroll: {
+    flexGrow: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.xl,
+  },
+  lockIcon: { marginBottom: space.md },
+  lockTitle: { marginBottom: space.xs },
+  lockSubtitle: {
+    marginBottom: space.xl,
+    textAlign: 'center',
+    paddingHorizontal: space.xl,
+  },
+  headerActions: { flexDirection: 'row', gap: space.sm },
+  bannerWrap: { paddingHorizontal: space.lg, paddingBottom: space.sm },
+  errorCard: { marginBottom: space.sm },
+  emptyWrap: { paddingHorizontal: space.lg },
+  cardHeading: { marginBottom: space.sm },
+  actionRow: { flexDirection: 'row', gap: space.sm, marginTop: space.md, flexWrap: 'wrap' },
+  searchWrap: { paddingHorizontal: space.lg, paddingBottom: space.sm },
   searchBar: {
+    minHeight: touchTarget.min,
     flexDirection: 'row',
     alignItems: 'center',
     gap: space.sm,
-    backgroundColor: colors.bgElevated,
     borderWidth: 1,
-    borderColor: colors.border,
     borderRadius: radii.sm,
     paddingHorizontal: space.md,
   },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 13,
-    paddingHorizontal: space.xs,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border,
+  searchInput: {
+    flex: 1,
+    minHeight: touchTarget.min,
+    paddingVertical: space.sm,
   },
-  rowPath: { flex: 1, color: colors.text, fontSize: 15 },
-  chev: { color: colors.faint, fontSize: 18, marginLeft: space.sm },
+  listContent: {
+    flexGrow: 1,
+    paddingHorizontal: space.lg,
+  },
+  emptySearch: { paddingTop: space.xl },
+  cacheFooter: {
+    paddingHorizontal: space.lg,
+    paddingTop: space.xs,
+    flexDirection: 'row',
+    gap: space.sm,
+  },
 });

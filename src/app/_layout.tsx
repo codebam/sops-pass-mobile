@@ -1,40 +1,45 @@
-import { DarkTheme, Stack, ThemeProvider } from 'expo-router';
+import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Platform, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AppProvider, useApp } from '../state/AppContext';
 import { Button, Header, Screen } from '../ui/kit';
-import { colors, space, type as typography } from '../ui/theme';
-
-// The navigator's own backdrop is visible during push/pop transitions — the
-// default (light) navigation theme flashes white on Android while going back,
-// so every theme color here has to be the app background.
-const navTheme = {
-  ...DarkTheme,
-  colors: {
-    ...DarkTheme.colors,
-    primary: colors.accent,
-    background: colors.bg,
-    card: colors.bg,
-    text: colors.text,
-    border: colors.border,
-    notification: colors.accent,
-  },
-};
+import { space, useAppTheme } from '../ui/theme';
 
 export default function RootLayout() {
+  const theme = useAppTheme();
+
+  // The navigator's own backdrop is visible during push/pop transitions —
+  // syncing every navigation color to the active app theme prevents flashes
+  // on Android while navigating in either dark or light appearance.
+  const navTheme = useMemo(() => {
+    const base = theme.isDark ? DarkTheme : DefaultTheme;
+    return {
+      ...base,
+      colors: {
+        ...base.colors,
+        primary: theme.colors.accent,
+        background: theme.colors.bg,
+        card: theme.colors.bg,
+        text: theme.colors.text,
+        border: theme.colors.border,
+        notification: theme.colors.accent,
+      },
+    };
+  }, [theme]);
+
   useEffect(() => {
-    // Root view / window background on Android — the area behind screens during
-    // transitions. Matches android:windowBackground written at prebuild time.
-    if (Platform.OS !== 'web') void SystemUI.setBackgroundColorAsync(colors.bg);
-  }, []);
+    // Root view / window background on Android — visible behind screens during
+    // transitions and under the edge-to-edge transparent system bars.
+    if (Platform.OS !== 'web') void SystemUI.setBackgroundColorAsync(theme.colors.bg);
+  }, [theme.colors.bg]);
 
   const content = (
     <ThemeProvider value={navTheme}>
       <AppProvider>
-        <StatusBar style="light" />
+        <StatusBar style={theme.statusBarStyle} animated />
         <LockGate />
       </AppProvider>
     </ThemeProvider>
@@ -53,13 +58,20 @@ export default function RootLayout() {
  */
 function LockGate() {
   const app = useApp();
+  const theme = useAppTheme();
 
   if (!app.ready) {
     return (
       <Screen>
         <Header title="sops-pass" />
         <View style={styles.center}>
-          <Text style={typography.subtitle}>Loading…</Text>
+          <Text
+            style={theme.type.subtitle}
+            allowFontScaling
+            maxFontSizeMultiplier={theme.fontScale.content}
+          >
+            Loading…
+          </Text>
         </View>
       </Screen>
     );
@@ -73,7 +85,8 @@ function LockGate() {
     <Stack
       screenOptions={{
         headerShown: false,
-        contentStyle: { backgroundColor: colors.bg },
+        contentStyle: { backgroundColor: theme.colors.bg },
+        statusBarStyle: theme.statusBarStyle,
         animation: 'slide_from_right',
       }}
     />
@@ -82,6 +95,7 @@ function LockGate() {
 
 function GlobalLockScreen() {
   const app = useApp();
+  const theme = useAppTheme();
   const [unlocking, setUnlocking] = useState(false);
   const inFlightRef = useRef(false);
   const attemptedRef = useRef(false);
@@ -106,18 +120,58 @@ function GlobalLockScreen() {
 
   return (
     <Screen>
-      <View style={styles.center}>
-        <Text style={{ fontSize: 42, marginBottom: space.md }}>🔒</Text>
-        <Text style={{ ...typography.title, marginBottom: space.xs }}>Locked</Text>
-        <Text style={{ ...typography.subtitle, marginBottom: space.xl, textAlign: 'center', paddingHorizontal: space.xl }}>
+      <ScrollView contentContainerStyle={styles.lockScroll} keyboardShouldPersistTaps="handled">
+        <Text
+          style={[theme.type.heroIcon, styles.lockIcon]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.fixed}
+          accessibilityElementsHidden
+          importantForAccessibility="no"
+        >
+          🔒
+        </Text>
+        <Text
+          style={[theme.type.title, styles.lockTitle]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.control}
+        >
+          Locked
+        </Text>
+        <Text
+          style={[theme.type.subtitle, styles.lockSubtitle]}
+          allowFontScaling
+          maxFontSizeMultiplier={theme.fontScale.content}
+        >
           Unlock to view your password store.
         </Text>
         <Button title="Unlock" onPress={() => void doUnlock()} loading={unlocking} disabled={unlocking} />
-      </View>
+      </ScrollView>
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingBottom: 80 },
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.xl,
+  },
+  lockScroll: {
+    flexGrow: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space.xl,
+  },
+  lockIcon: {
+    marginBottom: space.md,
+  },
+  lockTitle: {
+    marginBottom: space.xs,
+  },
+  lockSubtitle: {
+    marginBottom: space.xl,
+    textAlign: 'center',
+    paddingHorizontal: space.xl,
+  },
 });
