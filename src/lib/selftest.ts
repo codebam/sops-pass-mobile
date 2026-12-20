@@ -5,6 +5,8 @@
  * - For post-quantum identities (`AGE-SECRET-KEY-PQ-1...`): performs a full
  *   on-device ML-KEM-768+X25519 HPKE encrypt → armor → decode → decrypt
  *   round-trip against the device's own derived `age1pq1...` recipient.
+ *   This is intentionally loopback-only, with no network or CLI dependency;
+ *   independent CLI interoperability is covered by the PQ integration tests.
  * - For classical identities (`AGE-SECRET-KEY-1...`): tests the bundled
  *   X25519 challenge file addressed to `SELF_TEST_RECIPIENT`.
  */

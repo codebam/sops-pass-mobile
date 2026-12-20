@@ -124,7 +124,6 @@ interface AppApi {
   migrateToPqKey(opts?: KeyChangeOptions): Promise<AgeKeyPair>;
   replaceKey(identity: string, opts?: KeyChangeOptions): Promise<string>;
   clearFallbackKey(): Promise<void>;
-  resetKey(): Promise<void>;
   updateSettings(patch: Partial<PersistedSettings>): Promise<void>;
   updateSyncConfig(sync: Partial<SyncConfig>): Promise<void>;
   updateToken(token: string): Promise<void>;
@@ -612,8 +611,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await store.wipeAll();
   }, [applyVault]);
 
-  const resetKey = wipe;
-
   const isPostQuantum = identity ? isPqIdentity(identity) : false;
 
   const api = useMemo<AppApi>(
@@ -635,7 +632,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       migrateToPqKey,
       replaceKey,
       clearFallbackKey,
-      resetKey,
       updateSettings,
       updateSyncConfig,
       updateToken,
@@ -662,7 +658,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       migrateToPqKey,
       replaceKey,
       clearFallbackKey,
-      resetKey,
       updateSettings,
       updateSyncConfig,
       updateToken,
