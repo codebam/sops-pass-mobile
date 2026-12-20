@@ -402,6 +402,74 @@ describe('rankAutofillEntries', () => {
     expect(ranked.every((r) => r.matchKind === 'none')).toBe(true);
   });
 
+  it('httpOrigin_doesNotSilentlyMatchHttpsEntry', () => {
+    const entries: VaultEntry[] = [{ path: 'bank.com/alice', value: 'bank-pw' }];
+    const targets = [
+      { webDomain: 'http://bank.com', appPackage: 'com.android.chrome' },
+      { webDomain: 'http://bank.com', webScheme: 'http', appPackage: 'com.android.chrome' },
+      { webDomain: 'bank.com', webScheme: 'http', appPackage: 'com.android.chrome' },
+    ];
+
+    for (const target of targets) {
+      const ranked = rankAutofillEntries(entries, target);
+      expect(ranked[0].score).toBe(0);
+      expect(ranked[0].matchKind).toBe('none');
+    }
+  });
+
+  it('contentScheme_isNotHttpsCredentialOrigin', () => {
+    const entries: VaultEntry[] = [{ path: 'bank.com/alice', value: 'bank-pw' }];
+    for (const webDomain of ['content://bank.com', 'file://bank.com', 'custom://bank.com']) {
+      const ranked = rankAutofillEntries(entries, {
+        webDomain,
+        appPackage: 'com.android.chrome',
+      });
+      expect(ranked[0].score).toBe(0);
+      expect(ranked[0].matchKind).toBe('none');
+    }
+  });
+
+  it('conflictingSchemeMetadata_failsClosed', () => {
+    const entries: VaultEntry[] = [{ path: 'bank.com/alice', value: 'bank-pw' }];
+    for (const target of [
+      { webDomain: 'https://bank.com', webScheme: 'http' },
+      { webDomain: 'http://bank.com', webScheme: 'https' },
+      { webDomain: 'bank.com', webScheme: 'file' },
+    ]) {
+      const ranked = rankAutofillEntries(entries, target);
+      expect(ranked[0].score).toBe(0);
+      expect(ranked[0].matchKind).toBe('none');
+    }
+
+    const https = rankAutofillEntries(entries, {
+      webDomain: 'HTTPS://BANK.COM.:443/login',
+      webScheme: 'HTTPS',
+    });
+    expect(https[0].score).toBe(105);
+    expect(https[0].matchKind).toBe('exact-domain');
+  });
+
+  it('invalidBrowserDomain_doesNotFallBackToChromePackage', () => {
+    const entries: VaultEntry[] = [{ path: 'chrome.com/alice', value: 'chrome-pw' }];
+    for (const webDomain of ['not-a-domain', 'https://***']) {
+      const ranked = rankAutofillEntries(entries, {
+        webDomain,
+        appPackage: 'com.android.chrome',
+      });
+      expect(ranked[0].score).toBe(0);
+      expect(ranked[0].matchKind).toBe('none');
+    }
+  });
+
+  it('unicodeNormalizationFailure_failsClosed', () => {
+    const ranked = rankAutofillEntries([{ path: 'chrome.com/alice', value: 'chrome-pw' }], {
+      webDomain: 'https://пример.испытание',
+      appPackage: 'com.android.chrome',
+    });
+    expect(ranked[0].score).toBe(0);
+    expect(ranked[0].matchKind).toBe('none');
+  });
+
   it('identifies known browser packages accurately', () => {
     expect(isKnownBrowserPackage('com.android.chrome')).toBe(true);
     expect(isKnownBrowserPackage('ORG.MOZILLA.FIREFOX')).toBe(true);
