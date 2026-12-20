@@ -1,6 +1,6 @@
 import { Redirect, useRouter } from 'expo-router';
-import React, { useEffect, useMemo, useState } from 'react';
-import { FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useApp } from '../state/AppContext';
 import { Badge, Button, Card, Header, Note, Screen } from '../ui/kit';
 import { colors, radii, space, type as typography } from '../ui/theme';
@@ -21,8 +21,8 @@ export default function VaultScreen() {
   const [q, setQ] = useState('');
 
   useEffect(() => {
-    if (app.ready && app.identity) void app.refresh();
-  }, [app.ready, app.identity]); // intentionally only on boot / key change
+    if (app.ready && app.identity && !app.locked) void app.refresh();
+  }, [app.ready, app.identity, app.locked]); // only on boot / key change / unlock
 
   const entries = useMemo(() => {
     const all = app.vault?.entries ?? [];
@@ -45,8 +45,15 @@ export default function VaultScreen() {
   if (app.locked) return <LockScreen />;
 
   const vault = app.vault;
+  const cacheLabel = vault
+    ? vault.fromCache
+      ? vault.syncedAt > 0
+        ? `cache ${timeAgo(vault.syncedAt)}`
+        : 'cached'
+      : `synced ${timeAgo(vault.syncedAt)}`
+    : '';
   const subtitle = vault
-    ? `${vault.entries.length} entries · ${vault.fromCache ? 'cache' : 'synced'} ${timeAgo(vault.syncedAt)}` +
+    ? `${vault.entries.length} entries · ${cacheLabel}` +
       (vault.sha ? ` · ${vault.sha.slice(0, 7)}` : '')
     : app.syncing
       ? 'syncing…'
@@ -105,10 +112,21 @@ export default function VaultScreen() {
           <FlatList
             data={entries}
             keyExtractor={(item) => item.path}
-            contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: space.xxl }}
+            contentContainerStyle={{ flexGrow: 1, paddingHorizontal: space.lg, paddingBottom: space.xxl }}
             keyboardShouldPersistTaps="handled"
+            refreshControl={
+              <RefreshControl
+                refreshing={app.syncing}
+                onRefresh={() => void app.refresh()}
+                tintColor={colors.accent}
+                colors={[colors.accent]}
+                progressBackgroundColor={colors.bgElevated}
+              />
+            }
             renderItem={({ item }) => (
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={item.path}
                 style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.bgElevated }]}
                 onPress={() => router.push({ pathname: '/entry', params: { path: item.path } })}
               >
@@ -142,6 +160,7 @@ function SearchInput({ value, onChange }: { value: string; onChange: (v: string)
       onChangeText={onChange}
       placeholder="search entries…"
       placeholderTextColor={colors.faint}
+      accessibilityLabel="Search vault entries"
       style={{ flex: 1, color: colors.text, fontSize: 15, paddingVertical: 9 }}
       autoCapitalize="none"
       autoCorrect={false}
@@ -151,9 +170,28 @@ function SearchInput({ value, onChange }: { value: string; onChange: (v: string)
 
 function LockScreen() {
   const app = useApp();
+  const [unlocking, setUnlocking] = useState(false);
+  const inFlightRef = useRef(false);
+  const attemptedRef = useRef(false);
+
+  const doUnlock = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    setUnlocking(true);
+    try {
+      await app.unlock();
+    } finally {
+      inFlightRef.current = false;
+      setUnlocking(false);
+    }
+  }, [app]);
+
   useEffect(() => {
-    void app.unlock();
-  }, []);
+    if (attemptedRef.current) return;
+    attemptedRef.current = true;
+    void doUnlock();
+  }, [doUnlock]);
+
   return (
     <Screen>
       <View style={styles.center}>
@@ -162,7 +200,7 @@ function LockScreen() {
         <Text style={{ ...typography.subtitle, marginBottom: space.xl, textAlign: 'center', paddingHorizontal: space.xl }}>
           Unlock to view your password store.
         </Text>
-        <Button title="Unlock" onPress={() => void app.unlock()} />
+        <Button title="Unlock" onPress={() => void doUnlock()} loading={unlocking} disabled={unlocking} />
       </View>
     </Screen>
   );
