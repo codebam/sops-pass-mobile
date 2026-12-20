@@ -3,9 +3,11 @@
  * (Android Keystore-backed), the encrypted vault blob cached on disk.
  * The cached blob is ciphertext — safe at rest; the plaintext never touches disk.
  *
- * A tiny in-memory fallback keeps the web preview usable where secure storage
- * does not exist; on device the secure-store path is always taken.
+ * A tiny in-memory fallback keeps the web preview (and explicit test overrides)
+ * usable where secure storage does not exist; on native devices the
+ * secure-store path is always taken and errors propagate loudly.
  */
+import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import { File, Paths } from 'expo-file-system';
 import type { SyncConfig } from './types';
@@ -27,28 +29,61 @@ export const DEFAULT_SETTINGS: PersistedSettings = {
   autoClearClipboard: true,
 };
 
+export interface CachedVaultMeta {
+  sha: string;
+  syncedAt: number;
+  syncKey: string;
+  etag?: string;
+}
+
+export function syncConfigKey(cfg: SyncConfig): string {
+  return `${cfg.owner}/${cfg.repo}/${cfg.path}@${cfg.branch}`;
+}
+
 const memFallback = new Map<string, string>();
+let memFallbackOverride: boolean | null = null;
+
+function allowMemFallback(): boolean {
+  return memFallbackOverride ?? Platform.OS === 'web';
+}
+
+/** @internal Test helper to override platform detection for the in-memory fallback. */
+export function __setMemFallbackForTests(allow: boolean | null): void {
+  memFallbackOverride = allow;
+  memFallback.clear();
+}
 
 async function sGet(key: string): Promise<string | null> {
+  if (!allowMemFallback()) {
+    return (await SecureStore.getItemAsync(key)) ?? null;
+  }
   try {
     const v = await SecureStore.getItemAsync(key);
     if (v !== null && v !== undefined) return v;
   } catch {
-    /* secure store unavailable (e.g. web preview) */
+    /* secure store unavailable on web preview */
   }
   return memFallback.get(key) ?? null;
 }
 
 async function sSet(key: string, value: string): Promise<void> {
-  try {
+  if (!allowMemFallback()) {
     await SecureStore.setItemAsync(key, value);
     return;
+  }
+  try {
+    await SecureStore.setItemAsync(key, value);
+    memFallback.delete(key);
   } catch {
     memFallback.set(key, value);
   }
 }
 
 async function sDel(key: string): Promise<void> {
+  if (!allowMemFallback()) {
+    await SecureStore.deleteItemAsync(key);
+    return;
+  }
   try {
     await SecureStore.deleteItemAsync(key);
   } catch {
@@ -81,9 +116,9 @@ export async function saveToken(token: string): Promise<void> {
 }
 
 export async function loadSettings(): Promise<PersistedSettings> {
+  const raw = await sGet(K_SETTINGS);
+  if (!raw) return DEFAULT_SETTINGS;
   try {
-    const raw = await sGet(K_SETTINGS);
-    if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
     return {
       ...DEFAULT_SETTINGS,
@@ -96,12 +131,20 @@ export async function loadSettings(): Promise<PersistedSettings> {
 }
 export async function saveSettings(s: PersistedSettings): Promise<void> {
   await sSet(K_SETTINGS, JSON.stringify(s));
+  const meta = readCachedVaultMeta();
+  if (meta && meta.syncKey !== syncConfigKey(s.sync)) {
+    clearCachedVaultMeta();
+  }
 }
 
 // --- cached encrypted vault ------------------------------------------------
 
 function vaultCacheFile(): File {
   return new File(Paths.document, 'vault.enc.yaml');
+}
+
+function vaultCacheMetaFile(): File {
+  return new File(Paths.document, 'vault.enc.meta.json');
 }
 
 export function readCachedVault(): string | null {
@@ -114,9 +157,56 @@ export function readCachedVault(): string | null {
   }
 }
 
-export function writeCachedVault(text: string): void {
+export function readCachedVaultMeta(): CachedVaultMeta | null {
+  try {
+    const f = vaultCacheMetaFile();
+    if (!f.exists) return null;
+    const raw = f.textSync();
+    const parsed = JSON.parse(raw) as Partial<CachedVaultMeta>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.sha !== 'string' ||
+      typeof parsed.syncedAt !== 'number' ||
+      !Number.isFinite(parsed.syncedAt) ||
+      typeof parsed.syncKey !== 'string'
+    ) {
+      return null;
+    }
+    const meta: CachedVaultMeta = {
+      sha: parsed.sha,
+      syncedAt: parsed.syncedAt,
+      syncKey: parsed.syncKey,
+    };
+    if (typeof parsed.etag === 'string' && parsed.etag !== '') meta.etag = parsed.etag;
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedVaultMeta(meta: CachedVaultMeta): void {
+  try {
+    vaultCacheMetaFile().write(JSON.stringify(meta));
+  } catch {
+    /* cache metadata is best-effort */
+  }
+}
+
+export function clearCachedVaultMeta(): void {
+  try {
+    const f = vaultCacheMetaFile();
+    if (f.exists) f.delete();
+  } catch {
+    /* ignore */
+  }
+}
+
+export function writeCachedVault(text: string, meta?: CachedVaultMeta): void {
   try {
     vaultCacheFile().write(text);
+    if (meta) writeCachedVaultMeta(meta);
+    else clearCachedVaultMeta();
   } catch {
     /* cache is best-effort */
   }
@@ -129,6 +219,7 @@ export function clearCachedVault(): void {
   } catch {
     /* ignore */
   }
+  clearCachedVaultMeta();
 }
 
 /** Forget everything: identity, token, settings, cached vault. */
