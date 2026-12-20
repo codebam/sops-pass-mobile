@@ -117,9 +117,30 @@ jobs:
           set +o pipefail
           yes | sdkmanager --sdk_root="$sdk_root" --licenses > /dev/null
           set -o pipefail
+
+          available_packages="$(sdkmanager --sdk_root="$sdk_root" --list | awk '{sub(/\|.*/, ""); print $1}')"
+          platform_pkg=""
+          candidates=(
+            "platforms;android-${compile_sdk}"
+            "platforms;android-${compile_sdk}.0"
+            "platforms;android-${compile_sdk}.1"
+            "platforms;android-${compile_sdk}.2"
+          )
+          for candidate in "${candidates[@]}"; do
+            if printf '%s\n' "$available_packages" | grep -Fx -- "$candidate" > /dev/null; then
+              platform_pkg="$candidate"
+              break
+            fi
+          done
+          if [ -z "$platform_pkg" ]; then
+            echo "No matching Android SDK platform package found for compileSdk=${compile_sdk}; tried: ${candidates[*]}" >&2
+            exit 1
+          fi
+
+          echo "Resolved Android SDK platform package: ${platform_pkg}"
           sdkmanager --sdk_root="$sdk_root" --install \
             "platform-tools" \
-            "platforms;android-${compile_sdk}" \
+            "$platform_pkg" \
             "build-tools;${build_tools}"
 
       - name: Set up Gradle
