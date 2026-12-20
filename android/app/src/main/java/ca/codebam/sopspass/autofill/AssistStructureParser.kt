@@ -13,6 +13,7 @@ data class ParsedAssistStructure(
   val usernameId: AutofillId?,
   val passwordId: AutofillId?,
   val otpId: AutofillId?,
+  val webScheme: String? = null,
 ) {
   val fillableIds: Array<AutofillId>
     get() = listOfNotNull(usernameId, passwordId, otpId).distinct().toTypedArray()
@@ -84,8 +85,35 @@ object AssistStructureParser {
     "verify_code",
     "auth_code",
     "authcode",
+  )
+
+  private val GENERIC_SECURITY_CODE_KEYWORDS = listOf(
     "security_code",
     "securitycode",
+    "security code",
+  )
+
+  private val OTP_CONTEXT_KEYWORDS = listOf(
+    "totp",
+    "otp",
+    "2fa",
+    "mfa",
+    "authenticator",
+    "verification",
+    "one-time",
+    "one_time",
+    "onetime",
+  )
+
+  private val PAYMENT_CONTEXT_KEYWORDS = listOf(
+    "cvv",
+    "cvc",
+    "csc",
+    "credit",
+    "debit",
+    "billing",
+    "checkout",
+    "expir",
   )
 
   private val PASSWORD_KEYWORDS = listOf(
@@ -118,24 +146,56 @@ object AssistStructureParser {
     "easyweb",
   )
 
+  private val AMBIGUOUS_WORD_KEYWORDS = setOf(
+    "pwd",
+    "card",
+    "member",
+    "user",
+    "access",
+    "account",
+    "client",
+    "otp",
+    "2fa",
+    "mfa",
+  )
+
+  private val WORD_BOUNDARY_REGEXES: Map<String, Regex> = (
+    AMBIGUOUS_WORD_KEYWORDS +
+      GENERIC_SECURITY_CODE_KEYWORDS +
+      setOf("cvv", "cvc", "csc", "credit", "debit", "billing", "checkout")
+    ).associateWith { kw ->
+    Regex("(^|[^a-z])${Regex.escape(kw)}([^a-z]|$)")
+  }
+
+  private data class WebOrigin(
+    val domain: String,
+    val scheme: String?,
+  )
+
   private data class EditableField(
     val autofillId: AutofillId,
     var isPassword: Boolean,
+    val webOrigin: WebOrigin?,
   )
 
   private class ParseState {
-    var webDomain: String? = null
     var usernameId: AutofillId? = null
     var usernameScore: Int = 0
+    var usernameOrigin: WebOrigin? = null
     var passwordId: AutofillId? = null
     var passwordScore: Int = 0
+    var passwordOrigin: WebOrigin? = null
     var otpId: AutofillId? = null
     var otpScore: Int = 0
+    var otpOrigin: WebOrigin? = null
     val editableFields = ArrayList<EditableField>()
     var lastNonPasswordEditableId: AutofillId? = null
+    var lastNonPasswordEditableOrigin: WebOrigin? = null
     var precedingEditableBeforePassword: AutofillId? = null
+    var precedingEditableBeforePasswordOrigin: WebOrigin? = null
     var focusedEditableId: AutofillId? = null
     var focusedEditableIsPassword: Boolean = false
+    var focusedEditableOrigin: WebOrigin? = null
   }
 
   fun parse(
@@ -151,16 +211,25 @@ object AssistStructureParser {
     val state = ParseState()
     for (i in 0 until structure.windowNodeCount) {
       val root = structure.getWindowNodeAt(i).rootViewNode ?: continue
-      traverse(root, state, emptyList(), 0)
+      traverse(root, state, emptyList(), 0, null)
     }
 
     // Fallback 1: if a password field was found without an explicit username match,
     // use the non-password editable text field immediately preceding it in tree order.
     if (state.passwordId != null && state.usernameId == null) {
-      state.usernameId = findPrecedingNonPasswordEditable(state, state.passwordId!!)
-        ?: state.precedingEditableBeforePassword?.takeIf {
+      val preceding = findPrecedingNonPasswordEditable(state, state.passwordId!!)
+      if (preceding != null) {
+        state.usernameId = preceding.autofillId
+        state.usernameOrigin = preceding.webOrigin
+      } else {
+        val fallbackId = state.precedingEditableBeforePassword?.takeIf {
           it != state.passwordId && it != state.otpId
         }
+        if (fallbackId != null) {
+          state.usernameId = fallbackId
+          state.usernameOrigin = state.precedingEditableBeforePasswordOrigin
+        }
+      }
     }
 
     // Fallback 2: on explicit manual autofill requests, fall back to the focused editable
@@ -170,18 +239,39 @@ object AssistStructureParser {
       if (focusedId != null) {
         if (state.focusedEditableIsPassword) {
           state.passwordId = focusedId
+          state.passwordOrigin = state.focusedEditableOrigin
         } else {
           state.usernameId = focusedId
+          state.usernameOrigin = state.focusedEditableOrigin
         }
       }
     }
 
+    val selectedOrigin = when {
+      state.focusedEditableId != null && state.focusedEditableId == state.passwordId -> state.passwordOrigin
+      state.focusedEditableId != null && state.focusedEditableId == state.otpId -> state.otpOrigin
+      state.focusedEditableId != null && state.focusedEditableId == state.usernameId -> state.usernameOrigin
+      state.passwordId != null -> state.passwordOrigin
+      state.otpId != null -> state.otpOrigin
+      else -> state.usernameOrigin
+    }
+
+    val selectedScheme = selectedOrigin?.scheme?.lowercase()
+    val exposedDomain = selectedOrigin?.domain?.let { domain ->
+      if (selectedScheme == "http" && !domain.contains("://")) {
+        "http://$domain"
+      } else {
+        domain
+      }
+    }
+
     val parsed = ParsedAssistStructure(
-      webDomain = state.webDomain,
+      webDomain = exposedDomain,
       appPackage = appPackage,
       usernameId = state.usernameId,
       passwordId = state.passwordId,
       otpId = state.otpId,
+      webScheme = selectedScheme,
     )
     return if (parsed.isFillable) parsed else null
   }
@@ -191,14 +281,32 @@ object AssistStructureParser {
     state: ParseState,
     inheritedHints: List<String>,
     inheritedDepth: Int,
+    ancestorWebOrigin: WebOrigin?,
   ) {
-    val domain = node.webDomain?.trim()
-    if (state.webDomain == null && !domain.isNullOrEmpty()) {
-      state.webDomain = domain
+    val rawDomain = node.webDomain?.trim()?.takeIf { it.isNotEmpty() }
+    val rawScheme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      node.webScheme?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    } else {
+      null
+    }
+    val currentWebOrigin = if (rawDomain != null) {
+      val (parsedScheme, cleanDomain) = splitSchemeAndDomain(rawDomain)
+      if (cleanDomain != null) {
+        WebOrigin(
+          domain = cleanDomain,
+          scheme = rawScheme ?: parsedScheme,
+        )
+      } else {
+        ancestorWebOrigin
+      }
+    } else if (rawScheme != null && ancestorWebOrigin != null) {
+      ancestorWebOrigin.copy(scheme = rawScheme)
+    } else {
+      ancestorWebOrigin
     }
 
     val activeParentHints = if (inheritedDepth > 0) inheritedHints else emptyList()
-    inspectNode(node, state, activeParentHints)
+    inspectNode(node, state, activeParentHints, currentWebOrigin)
 
     if (node.childCount <= 0) return
 
@@ -223,7 +331,20 @@ object AssistStructureParser {
 
     for (i in 0 until node.childCount) {
       val child = node.getChildAt(i) ?: continue
-      traverse(child, state, childHints, childDepth)
+      traverse(child, state, childHints, childDepth, currentWebOrigin)
+    }
+  }
+
+  private fun splitSchemeAndDomain(raw: String): Pair<String?, String?> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null to null
+    val schemeSep = trimmed.indexOf("://")
+    return if (schemeSep > 0) {
+      val scheme = trimmed.substring(0, schemeSep).lowercase().takeIf { it.isNotEmpty() }
+      val rest = trimmed.substring(schemeSep + 3).trim().takeIf { it.isNotEmpty() }
+      scheme to rest
+    } else {
+      null to trimmed
     }
   }
 
@@ -231,6 +352,7 @@ object AssistStructureParser {
     node: AssistStructure.ViewNode,
     state: ParseState,
     parentHints: List<String>,
+    webOrigin: WebOrigin?,
   ) {
     val autofillId = node.autofillId ?: return
     val hints = node.autofillHints?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }.orEmpty()
@@ -246,28 +368,30 @@ object AssistStructureParser {
       }
     }
 
-    val canAutofill = node.autofillType != View.AUTOFILL_TYPE_NONE ||
-      hints.isNotEmpty() ||
-      isHtmlInput ||
-      isEditText
-    if (!canAutofill) return
+    val isNonTextAutofillType = node.autofillType == View.AUTOFILL_TYPE_TOGGLE ||
+      node.autofillType == View.AUTOFILL_TYPE_LIST ||
+      node.autofillType == View.AUTOFILL_TYPE_DATE
+    if (isNonTextAutofillType) return
+
+    val isEditableText = node.autofillType == View.AUTOFILL_TYPE_TEXT || isHtmlInput || isEditText
+    if (!isEditableText) return
 
     val focusBonus = if (node.isFocused) 1 else 0
     val tokens = collectHeuristicTokens(node, htmlAttrs, parentHints)
-    val isEditableText = node.autofillType == View.AUTOFILL_TYPE_TEXT || isHtmlInput || isEditText
     val isSearchField = htmlType == "search" || tokens.contains("search")
     val isPasswordInput = isPasswordInputType(node.inputType) || htmlType == "password"
 
-    if (isEditableText && node.isFocused) {
+    if (node.isFocused) {
       state.focusedEditableId = autofillId
       state.focusedEditableIsPassword = isPasswordInput
+      state.focusedEditableOrigin = webOrigin
     }
 
     var trackedEditable: EditableField? = null
-    if (isEditableText && !isSearchField) {
+    if (!isSearchField) {
       trackedEditable = state.editableFields.firstOrNull { it.autofillId == autofillId }
       if (trackedEditable == null) {
-        trackedEditable = EditableField(autofillId, isPasswordInput)
+        trackedEditable = EditableField(autofillId, isPasswordInput, webOrigin)
         state.editableFields.add(trackedEditable)
       } else if (isPasswordInput) {
         trackedEditable.isPassword = true
@@ -281,6 +405,7 @@ object AssistStructureParser {
       if (total > state.otpScore && autofillId != state.passwordId && autofillId != state.usernameId) {
         state.otpId = autofillId
         state.otpScore = total
+        state.otpOrigin = webOrigin
       }
       return
     }
@@ -293,15 +418,21 @@ object AssistStructureParser {
       if (total > state.passwordScore && autofillId != state.otpId && autofillId != state.usernameId) {
         state.passwordId = autofillId
         state.passwordScore = total
-        state.precedingEditableBeforePassword = state.lastNonPasswordEditableId?.takeIf {
-          it != autofillId
+        state.passwordOrigin = webOrigin
+        if (state.lastNonPasswordEditableId != autofillId) {
+          state.precedingEditableBeforePassword = state.lastNonPasswordEditableId
+          state.precedingEditableBeforePasswordOrigin = state.lastNonPasswordEditableOrigin
+        } else {
+          state.precedingEditableBeforePassword = null
+          state.precedingEditableBeforePasswordOrigin = null
         }
       }
       return
     }
 
-    if (isEditableText && !isSearchField && !isPasswordInput) {
+    if (!isSearchField && !isPasswordInput) {
       state.lastNonPasswordEditableId = autofillId
+      state.lastNonPasswordEditableOrigin = webOrigin
     }
 
     // 3. Check Username / Email.
@@ -311,6 +442,7 @@ object AssistStructureParser {
       if (total > state.usernameScore && autofillId != state.passwordId && autofillId != state.otpId) {
         state.usernameId = autofillId
         state.usernameScore = total
+        state.usernameOrigin = webOrigin
       }
     }
   }
@@ -318,7 +450,7 @@ object AssistStructureParser {
   private fun findPrecedingNonPasswordEditable(
     state: ParseState,
     passwordId: AutofillId,
-  ): AutofillId? {
+  ): EditableField? {
     val pwIdx = state.editableFields.indexOfFirst { it.autofillId == passwordId }
     if (pwIdx <= 0) return null
     for (i in (pwIdx - 1) downTo 0) {
@@ -327,7 +459,7 @@ object AssistStructureParser {
         candidate.autofillId != state.otpId &&
         !candidate.isPassword
       ) {
-        return candidate.autofillId
+        return candidate
       }
     }
     return null
@@ -394,11 +526,29 @@ object AssistStructureParser {
     htmlAttrs: Map<String, String>,
     tokens: String,
   ): Int {
-    if (hints.any { h -> h in OTP_HINTS || h.contains("otp") || h.contains("2fa") }) return 3
+    if (
+      hints.any { h ->
+        h in OTP_HINTS ||
+          matchesWordBoundary(h, "otp") ||
+          matchesWordBoundary(h, "2fa") ||
+          matchesWordBoundary(h, "mfa")
+      }
+    ) {
+      return 3
+    }
     val autocomplete = htmlAttrs["autocomplete"]?.lowercase().orEmpty()
     if (autocomplete.contains("one-time-code")) return 3
-    if (tokens.isNotEmpty() && OTP_KEYWORDS.any { kw -> matchesWordOrSubtoken(tokens, kw) }) {
-      return 1
+    if (tokens.isNotEmpty() && !autocomplete.startsWith("cc-")) {
+      if (OTP_KEYWORDS.any { kw -> matchesKeyword(tokens, kw) }) {
+        return 1
+      }
+      if (
+        GENERIC_SECURITY_CODE_KEYWORDS.any { kw -> matchesWordBoundary(tokens, kw) } &&
+        !hasPaymentContext(autocomplete, tokens) &&
+        OTP_CONTEXT_KEYWORDS.any { kw -> matchesKeyword(tokens, kw) }
+      ) {
+        return 1
+      }
     }
     return 0
   }
@@ -416,7 +566,7 @@ object AssistStructureParser {
       return 3
     }
     if (isPasswordInputType(inputType)) return 2
-    if (tokens.isNotEmpty() && PASSWORD_KEYWORDS.any { kw -> tokens.contains(kw) }) return 1
+    if (tokens.isNotEmpty() && PASSWORD_KEYWORDS.any { kw -> matchesKeyword(tokens, kw) }) return 1
     return 0
   }
 
@@ -434,7 +584,14 @@ object AssistStructureParser {
     }
     if (isEmailInputType(inputType)) return 2
     if (htmlType != "search" && tokens.isNotEmpty() && !tokens.contains("search")) {
-      if (USERNAME_KEYWORDS.any { kw -> tokens.contains(kw) }) return 1
+      val paymentContext = hasPaymentContext(autocomplete, tokens)
+      if (
+        USERNAME_KEYWORDS.any { kw ->
+          if (kw == "card" && paymentContext) false else matchesKeyword(tokens, kw)
+        }
+      ) {
+        return 1
+      }
     }
     return 0
   }
@@ -462,11 +619,23 @@ object AssistStructureParser {
       )
   }
 
-  private fun matchesWordOrSubtoken(haystack: String, keyword: String): Boolean {
-    if (keyword.length > 3) return haystack.contains(keyword)
-    // For short tokens like "otp", "2fa", "mfa", require non-alpha boundaries so words
-    // like "notepad" or "photo" don't falsely trigger OTP detection.
-    val regex = Regex("(^|[^a-z])${Regex.escape(keyword)}([^a-z]|$)")
+  private fun hasPaymentContext(autocomplete: String, tokens: String): Boolean {
+    if (autocomplete.startsWith("cc-")) return true
+    return PAYMENT_CONTEXT_KEYWORDS.any { kw ->
+      if (kw == "expir") tokens.contains(kw) else matchesWordBoundary(tokens, kw)
+    }
+  }
+
+  private fun matchesKeyword(haystack: String, keyword: String): Boolean {
+    if (keyword.length <= 3 || keyword in AMBIGUOUS_WORD_KEYWORDS) {
+      return matchesWordBoundary(haystack, keyword)
+    }
+    return haystack.contains(keyword)
+  }
+
+  private fun matchesWordBoundary(haystack: String, keyword: String): Boolean {
+    val regex = WORD_BOUNDARY_REGEXES[keyword]
+      ?: Regex("(^|[^a-z])${Regex.escape(keyword)}([^a-z]|$)")
     return regex.containsMatchIn(haystack)
   }
 }

@@ -68,6 +68,20 @@ const MULTI_PART_SUFFIXES = new Set([
   'com.ua',
   'com.pl',
   'gc.ca',
+  'github.io',
+  'gitlab.io',
+  'pages.dev',
+  'vercel.app',
+  'netlify.app',
+  'ts.net',
+  'amazonaws.com',
+]);
+
+// Shared hosting suffixes where sibling subdomains belong to unrelated services
+// or tenants, so only exact host matches are allowed.
+const EXACT_HOST_ONLY_SUFFIXES = new Set([
+  'ts.net',
+  'amazonaws.com',
 ]);
 
 const NON_DOMAIN_EXTENSIONS = new Set([
@@ -205,6 +219,11 @@ const REVERSE_DNS_TLDS = new Set([
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
+export function isKnownBrowserPackage(appPackage: string | null | undefined): boolean {
+  if (!appPackage) return false;
+  return KNOWN_BROWSER_PACKAGES.has(appPackage.trim().toLowerCase());
+}
+
 /**
  * Normalize a raw domain or URL string into a lowercase hostname without
  * scheme, userinfo, port, path, trailing dots, or leading `www.`.
@@ -220,8 +239,8 @@ export function normalizeDomain(raw: string | null | undefined): string | null {
     s = s.slice(schemeIdx + 3);
   }
 
-  // Strip path, query, fragment
-  const cutIdx = s.search(/[/?#]/);
+  // Strip path, query, fragment, and backslash (prevents evil.com\@github.com confusion)
+  const cutIdx = s.search(/[/?#\\]/);
   if (cutIdx >= 0) {
     s = s.slice(0, cutIdx);
   }
@@ -250,13 +269,21 @@ export function normalizeDomain(raw: string | null | undefined): string | null {
 /** Return true if `segment` looks like a DNS domain name (not an email or filename). */
 export function looksLikeDomain(segment: string): boolean {
   const s = segment.trim().toLowerCase();
-  if (!s || s.includes('@') || s.includes(' ') || s.includes('/')) return false;
+  if (!s || s.includes('@') || s.includes(' ') || s.includes('/') || s.includes('\\')) return false;
   if (!DOMAIN_LABEL_RE.test(s)) return false;
   const parts = s.split('.');
   const tld = parts[parts.length - 1];
   if (tld.length < 2 || !/^[a-z]+$/.test(tld)) return false;
   if (NON_DOMAIN_EXTENSIONS.has(tld)) return false;
   return true;
+}
+
+function isExactHostOnlyDomain(host: string): boolean {
+  const clean = host.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  for (const suffix of EXACT_HOST_ONLY_SUFFIXES) {
+    if (clean === suffix || clean.endsWith(`.${suffix}`)) return true;
+  }
+  return false;
 }
 
 /** Return the registrable domain (eTLD+1) for a normalized hostname. */
@@ -357,29 +384,52 @@ export function parseVaultEntry(entry: VaultEntry): ParsedCredential {
   const lines = entry.value.split(/\r?\n/);
   const firstLine = lines[0] ?? '';
   const firstLineTrimmed = firstLine.trim();
-  const password =
-    firstLineTrimmed.length > 0 && !firstLineTrimmed.toLowerCase().startsWith('otpauth://')
-      ? firstLine
-      : null;
-
   const otpUri = findOtpauthUri(entry.value);
 
-  // Parse pass-style `key: value` metadata lines (lines 2+).
-  let explicitDomain: string | null = null;
-  let explicitUser: string | null = null;
-  let explicitUserPriority = -1;
-
+  // Parse pass-style `key: value` metadata lines (lines 2+, and line 1 when it
+  // starts a multi-line metadata block such as `username: alice\npassword: ...`).
+  const kvLineRe = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/;
   const userKeyPriority: Record<string, number> = {
     username: 4,
     user: 3,
     login: 2,
     email: 1,
   };
+  const passwordKeys = new Set(['password', 'pass']);
+  const domainKeys = new Set(['url', 'host', 'domain']);
+  const isKnownKvLine = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase().startsWith('otpauth://')) return false;
+    const match = kvLineRe.exec(trimmed);
+    if (!match) return false;
+    const key = match[1].toLowerCase();
+    return key in userKeyPriority || passwordKeys.has(key) || domainKeys.has(key);
+  };
 
-  for (let i = 1; i < lines.length; i++) {
+  const firstLineIsMetadata =
+    isKnownKvLine(firstLineTrimmed) &&
+    lines.slice(1).some((raw) => {
+      const t = raw.trim();
+      if (!t) return false;
+      return t.toLowerCase().startsWith('otpauth://') || isKnownKvLine(t);
+    });
+
+  let password: string | null =
+    !firstLineIsMetadata &&
+    firstLineTrimmed.length > 0 &&
+    !firstLineTrimmed.toLowerCase().startsWith('otpauth://')
+      ? firstLine
+      : null;
+
+  let explicitDomain: string | null = null;
+  let explicitUser: string | null = null;
+  let explicitUserPriority = -1;
+  let explicitPassword: string | null = null;
+
+  for (let i = firstLineIsMetadata ? 0 : 1; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || line.toLowerCase().startsWith('otpauth://')) continue;
-    const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(line);
+    const m = kvLineRe.exec(line);
     if (!m) continue;
     const key = m[1].toLowerCase();
     const val = m[2].trim();
@@ -391,12 +441,20 @@ export function parseVaultEntry(entry: VaultEntry): ParsedCredential {
         explicitUser = val;
         explicitUserPriority = prio;
       }
-    } else if (key === 'url' || key === 'host' || key === 'domain') {
+    } else if (firstLineIsMetadata && passwordKeys.has(key)) {
+      if (explicitPassword === null) {
+        explicitPassword = val;
+      }
+    } else if (domainKeys.has(key)) {
       if (!explicitDomain) {
         const norm = normalizeDomain(val);
         if (norm) explicitDomain = norm;
       }
     }
+  }
+
+  if (firstLineIsMetadata) {
+    password = explicitPassword;
   }
 
   return {
@@ -431,24 +489,30 @@ function scoreCredential(
 
   // 1. Web domain matching
   if (targetDomain && targetReg) {
+    const exactHostOnly = isExactHostOnlyDomain(targetDomain);
+    const barePublicSuffix = MULTI_PART_SUFFIXES.has(targetDomain);
+
     if (entryDomain && entryReg) {
       if (entryDomain === targetDomain) {
         // Exact host match (highest)
         consider(105, 'exact-domain');
-      } else if (entryDomain === targetReg) {
+      } else if (!exactHostOnly && !barePublicSuffix && entryDomain === targetReg) {
         // Entry is the exact registrable apex domain for a subdomain request
         // (e.g. entry `github.com` for `login.github.com`)
         consider(100, 'exact-domain');
-      } else if (entryReg === targetReg) {
+      } else if (!exactHostOnly && !barePublicSuffix && entryReg === targetReg) {
         // Subdomain match (e.g. `gist.github.com` for `github.com` or `login.github.com`)
         consider(80, 'subdomain');
       }
     }
 
-    // Substring fallback against web domain core label
-    const label = registrableLabel(targetReg);
-    if (label.length >= 3 && (pathLower.includes(label) || domainLower.includes(label))) {
-      consider(30, 'substring');
+    // Substring fallback against web domain core label (require >= 4 chars to
+    // avoid false positives such as `app.com` matching `apple.com`).
+    if (!exactHostOnly && !barePublicSuffix) {
+      const label = registrableLabel(targetReg);
+      if (label.length >= 4 && (pathLower.includes(label) || domainLower.includes(label))) {
+        consider(30, 'substring');
+      }
     }
   }
 
@@ -467,13 +531,13 @@ function scoreCredential(
         }
       }
       const pkgLabel = registrableLabel(pkgReg);
-      if (pkgLabel.length >= 3 && (pathLower.includes(pkgLabel) || domainLower.includes(pkgLabel))) {
+      if (pkgLabel.length >= 4 && (pathLower.includes(pkgLabel) || domainLower.includes(pkgLabel))) {
         consider(35, 'substring');
       }
     }
 
     for (const token of parsedPkg.tokens) {
-      if (pathLower.includes(token) || domainLower.includes(token)) {
+      if (token.length >= 4 && (pathLower.includes(token) || domainLower.includes(token))) {
         consider(30, 'substring');
       }
     }
