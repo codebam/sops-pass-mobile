@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
-import { recipientForIdentity } from '../age';
+import { describe, expect, it, vi } from 'vitest';
+import { generateAgeKeyPair, recipientForIdentity } from '../age';
 import { deviceKeySelfTest, SELF_TEST_RECIPIENT } from '../selftest';
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), '../../../test/fixtures');
@@ -17,6 +17,23 @@ function readIdentity(path: string): string {
 }
 
 describe('device-key self-test', () => {
+  it('keeps the PQ round-trip loopback-only with no network dependency', async () => {
+    const fetchMock = vi.fn(() => {
+      throw new Error('unexpected network access');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const kp = await generateAgeKeyPair();
+      const res = await deviceKeySelfTest(kp.identity);
+      expect(res.ok).toBe(true);
+      expect(res.derivedRecipient).toBe(kp.recipient);
+      expect(res.message).toContain('round-trip succeeded');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('targets a well-formed age X25519 recipient', () => {
     expect(SELF_TEST_RECIPIENT).toMatch(/^age1[0-9a-z]{58}$/);
   });

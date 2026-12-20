@@ -22,8 +22,11 @@ usage() {
 }
 
 [ -n "$RECIPIENT" ] || usage
-if ! printf '%s' "$RECIPIENT" | grep -qE '^age1[0-9a-z]{20,}$'; then
-  echo "error: '$RECIPIENT' does not look like an age X25519 recipient (age1...)" >&2
+# The app generates classical X25519 recipients (32-byte public keys) and PQ
+# ML-KEM-768+X25519 recipients (1216-byte public keys). Validate the exact
+# bech32 body lengths and charset (which excludes 1, b, i, and o).
+if ! printf '%s' "$RECIPIENT" | grep -qE '^age1(pq1[02-9ac-hj-np-z]{1952}|[02-9ac-hj-np-z]{58})$'; then
+  echo "error: '$RECIPIENT' does not look like a supported age recipient (age1... or age1pq1...)" >&2
   exit 1
 fi
 
