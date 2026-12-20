@@ -1,22 +1,27 @@
 /**
- * Pure-TypeScript SOPS (v3, YAML store, AES256_GCM + age) decryption.
+ * Pure-TypeScript SOPS (v3, YAML store, AES256_GCM + age) encryption & decryption.
  *
  * Ported faithfully from getsops/sops v3.13.3:
- *   - aes/cipher.go          (ENC[...] value format, AES-256-GCM, variable nonce size)
- *   - sops.go                (Tree.Decrypt walk, MAC = SHA-512 over plaintext leaf values)
+ *   - aes/cipher.go          (ENC[...] value format, AES-256-GCM, 32-byte nonce)
+ *   - sops.go                (Tree.Encrypt / Tree.Decrypt walk, MAC = SHA-512 over plaintext leaf values)
  *   - decrypt/decrypt.go     (MAC verification: stored MAC AES-GCM'd with AAD = RFC3339 lastmodified)
  *   - stores/*, age source   (metadata shape: sops.age[] / sops.key_groups[] with armored age data keys)
  *
  * Runs in Expo Go / Hermes: only @noble + @scure + `yaml` — no WebCrypto, no native modules.
- * Decryption-only: no randomness is consumed on this path.
  */
 import * as age from 'age-encryption';
 import { gcm } from '@noble/ciphers/aes.js';
 import { sha256, sha512 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
 import { base64 } from '@scure/base';
-import { parse as parseYaml } from 'yaml';
-import { decryptToBytes, prepareAgeIdentity, type PreparedAgeIdentity } from './age';
+import { parse as parseYaml, Scalar, stringify as stringifyYaml } from 'yaml';
+import {
+  decryptToBytes,
+  encryptToBytes,
+  makeAgeRecipient,
+  prepareAgeIdentity,
+  type PreparedAgeIdentity,
+} from './age';
 import { utf8Decode, utf8Encode } from './utf8';
 
 export class SopsError extends Error {
@@ -171,6 +176,50 @@ function decryptValueInternal(ciphertext: string, key: Uint8Array, additionalDat
  */
 export function decryptValue(ciphertext: string, key: Uint8Array, additionalData: string): unknown {
   return decryptValueInternal(ciphertext, key, additionalData).value;
+}
+
+const SOPS_NONCE_SIZE = 32; // matches getsops/sops aes/cipher.go default nonceSize
+
+/**
+ * Encrypt one leaf value into SOPS `ENC[AES256_GCM,...]` format (or `""` for an empty string).
+ * `additionalData` is the sops AAD: the ":"-joined key path with a trailing ":" (or RFC3339 lastmodified for MAC).
+ */
+export function encryptValue(value: unknown, key: Uint8Array, additionalData: string): string {
+  if (key.length !== 32) {
+    throw new SopsFormatError(`unexpected data key length ${key.length} (expected 32)`);
+  }
+  if (value === '') return ''; // sops' isEmpty() path
+
+  let datatype: string;
+  let plainBytes: Uint8Array;
+  if (typeof value === 'string') {
+    datatype = 'str';
+    plainBytes = utf8(value);
+  } else if (value instanceof Uint8Array) {
+    if (value.length === 0) return '';
+    datatype = 'bytes';
+    plainBytes = value;
+  } else if (typeof value === 'bigint') {
+    datatype = 'int';
+    plainBytes = utf8(value.toString(10));
+  } else if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new SopsFormatError('non-finite number cannot be encrypted');
+    }
+    datatype = Number.isSafeInteger(value) && !Object.is(value, -0) ? 'int' : 'float';
+    plainBytes = utf8(formatNumberForMac(value));
+  } else if (typeof value === 'boolean') {
+    datatype = 'bool';
+    plainBytes = utf8(value ? 'true' : 'false');
+  } else {
+    throw new SopsFormatError(`unsupported value type for sops encryption: ${typeof value}`);
+  }
+
+  const iv = randomBytes(SOPS_NONCE_SIZE);
+  const encrypted = gcm(key, iv, utf8(additionalData)).encrypt(plainBytes);
+  const data = encrypted.subarray(0, encrypted.length - 16);
+  const tag = encrypted.subarray(encrypted.length - 16);
+  return `ENC[AES256_GCM,data:${base64.encode(data)},iv:${base64.encode(iv)},tag:${base64.encode(tag)},type:${datatype}]`;
 }
 
 // ---------------------------------------------------------------------------
@@ -485,6 +534,196 @@ export async function decryptSopsYaml(
     }
 
     return { data: toPlain(decrypted) as Record<string, unknown>, metadata, macVerified, usedRecipient };
+  } finally {
+    dataKey.fill(0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// full document encryption
+// ---------------------------------------------------------------------------
+
+export interface EncryptSopsOptions {
+  /** Override `sops.lastmodified` (RFC3339 string or Date). Defaults to `new Date()`. */
+  lastModified?: Date | string;
+}
+
+const UNSUPPORTED_MASTER_KEY_FIELDS = ['kms', 'gcp_kms', 'azure_kv', 'hc_vault', 'pgp'] as const;
+
+function hasNonEmptyArray(obj: Record<string, unknown>, key: string): boolean {
+  const v = obj[key];
+  return Array.isArray(v) && v.length > 0;
+}
+
+function extractRecipients(meta: SopsMetadata): { recipients: string[]; useKeyGroups: boolean } {
+  for (const field of UNSUPPORTED_MASTER_KEY_FIELDS) {
+    if (hasNonEmptyArray(meta, field)) {
+      throw new SopsFormatError(
+        `cannot re-encrypt sops file with non-age key backend "${field}" (only age recipients are supported)`,
+      );
+    }
+  }
+  if (Array.isArray(meta.age) && meta.age.length > 0) {
+    const recipients = meta.age.map((st, idx) => {
+      if (!st || typeof st.recipient !== 'string' || st.recipient.trim().length === 0) {
+        throw new SopsFormatError(`sops.age[${idx}] is missing a valid recipient`);
+      }
+      return st.recipient.trim();
+    });
+    return { recipients, useKeyGroups: false };
+  }
+  const groups = meta.key_groups;
+  if (Array.isArray(groups) && groups.length > 0) {
+    if (groups.length > 1) {
+      throw new SopsFormatError('multiple sops key groups (Shamir secret sharing) are not supported by this app');
+    }
+    const g = groups[0] as Record<string, unknown> | undefined;
+    if (g) {
+      for (const field of UNSUPPORTED_MASTER_KEY_FIELDS) {
+        if (hasNonEmptyArray(g, field)) {
+          throw new SopsFormatError(
+            `cannot re-encrypt sops key_groups[0] with non-age key backend "${field}" (only age recipients are supported)`,
+          );
+        }
+      }
+      if (Array.isArray(g.age) && g.age.length > 0) {
+        const recipients = (g.age as SopsAgeStanza[]).map((st, idx) => {
+          if (!st || typeof st.recipient !== 'string' || st.recipient.trim().length === 0) {
+            throw new SopsFormatError(`sops.key_groups[0].age[${idx}] is missing a valid recipient`);
+          }
+          return st.recipient.trim();
+        });
+        return { recipients, useKeyGroups: true };
+      }
+    }
+  }
+  throw new SopsFormatError('no age recipients found in sops metadata (pgp/kms-only files are not supported)');
+}
+
+function walkEncryptValue(v: unknown, path: string[], ctx: WalkCtx): unknown {
+  if (v === null || v === undefined) {
+    // sops: nil values are neither encrypted nor included in the MAC.
+    return null;
+  }
+  if (Array.isArray(v)) {
+    // sops walkSlice does NOT append the index to the path.
+    return v.map((el) => walkEncryptValue(el, path, ctx));
+  }
+  if (v instanceof Map) {
+    const out = new Map<unknown, unknown>();
+    for (const [k, val] of v) out.set(k, walkEncryptValue(val, [...path, String(k)], ctx));
+    return out;
+  }
+  if (typeof v === 'object' && !(v instanceof Uint8Array)) {
+    const out = new Map<string, unknown>();
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      out.set(k, walkEncryptValue(val, [...path, k], ctx));
+    }
+    return out;
+  }
+
+  const encrypted = shouldBeEncrypted(path, ctx.meta);
+  if (!ctx.macOnlyEncrypted || encrypted) {
+    ctx.macHash.update(toMacBytes(v));
+  }
+  if (!encrypted) return v;
+  const pathString = path.join(':') + ':';
+  return encryptValue(v, ctx.dataKey, pathString);
+}
+
+async function wrapDataKeyForRecipients(dataKey: Uint8Array, recipients: string[]): Promise<SopsAgeStanza[]> {
+  const stanzas: SopsAgeStanza[] = [];
+  for (const recipient of recipients) {
+    let wrappedRecipient: age.Recipient;
+    try {
+      wrappedRecipient = makeAgeRecipient(recipient);
+    } catch {
+      throw new SopsFormatError('invalid age recipient in sops metadata');
+    }
+    const encrypter = new age.Encrypter();
+    encrypter.addRecipient(wrappedRecipient);
+    const ciphertext = await encryptToBytes(encrypter, dataKey);
+    const armored = age.armor.encode(ciphertext);
+    stanzas.push({ recipient, enc: armored });
+  }
+  return stanzas;
+}
+
+/**
+ * Encrypt a plaintext data tree into a SOPS v3 YAML document using the vault's
+ * existing age recipients and SOPS metadata rules (suffix/regex/mac_only_encrypted).
+ * Generates a fresh 32-byte AES-256-GCM data key, wraps it to every age recipient,
+ * computes and encrypts the SHA-512 MAC with RFC3339 `lastmodified` AAD, and zeroes
+ * the data key before returning.
+ */
+export async function encryptSopsYaml(
+  data: Record<string, unknown>,
+  metadata: SopsMetadata,
+  options?: EncryptSopsOptions,
+): Promise<string> {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data instanceof Uint8Array) {
+    throw new SopsFormatError('expected a plain object at the document root');
+  }
+  if (Object.prototype.hasOwnProperty.call(data, 'sops')) {
+    throw new SopsFormatError('data tree must not contain the reserved top-level "sops" key');
+  }
+  if (!metadata || typeof metadata !== 'object') {
+    throw new SopsFormatError('sops metadata is required for encryption');
+  }
+
+  // Fail closed on invalid metadata regexes before generating keys or encrypting.
+  const unencRegex = metaStr(metadata, 'unencrypted_regex');
+  if (unencRegex) compileMetaRegex(unencRegex, 'unencrypted_regex');
+  const encRegex = metaStr(metadata, 'encrypted_regex');
+  if (encRegex) compileMetaRegex(encRegex, 'encrypted_regex');
+
+  const { recipients, useKeyGroups } = extractRecipients(metadata);
+
+  const lastModifiedRaw =
+    options?.lastModified instanceof Date
+      ? options.lastModified.toISOString()
+      : typeof options?.lastModified === 'string' && options.lastModified.trim().length > 0
+        ? options.lastModified.trim()
+        : new Date().toISOString();
+  const lastmodified = normalizeRfc3339(lastModifiedRaw);
+
+  const dataKey = randomBytes(32);
+  try {
+    const ctx: WalkCtx = {
+      dataKey,
+      meta: metadata,
+      macHash: sha512.create(),
+      macOnlyEncrypted: metadata.mac_only_encrypted === true,
+    };
+    if (ctx.macOnlyEncrypted) ctx.macHash.update(MAC_ONLY_ENCRYPTED_INIT);
+
+    const encryptedDoc = new Map<string, unknown>();
+    for (const [k, v] of Object.entries(data)) {
+      encryptedDoc.set(k, walkEncryptValue(v, [k], ctx));
+    }
+
+    const macHex = hexUpper(ctx.macHash.digest());
+    const encryptedMac = encryptValue(macHex, dataKey, lastmodified);
+    const wrappedStanzas = await wrapDataKeyForRecipients(dataKey, recipients);
+
+    const nextMeta: SopsMetadata = { ...metadata };
+    if (useKeyGroups) {
+      const firstGroup = metadata.key_groups?.[0] ?? {};
+      nextMeta.key_groups = [{ ...firstGroup, age: wrappedStanzas }];
+      delete nextMeta.age;
+    } else {
+      nextMeta.age = wrappedStanzas;
+    }
+    const lastModifiedScalar = new Scalar(lastmodified);
+    lastModifiedScalar.type = Scalar.QUOTE_DOUBLE;
+    nextMeta.lastmodified = lastModifiedScalar;
+    nextMeta.mac = encryptedMac;
+    if (typeof nextMeta.version !== 'string' || nextMeta.version.trim().length === 0) {
+      nextMeta.version = '3.13.3';
+    }
+
+    encryptedDoc.set('sops', nextMeta);
+    return stringifyYaml(encryptedDoc, { indent: 4, lineWidth: 0 });
   } finally {
     dataKey.fill(0);
   }

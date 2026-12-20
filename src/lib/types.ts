@@ -24,6 +24,23 @@ export interface Vault {
   fromCache: boolean;
 }
 
+export interface AddEntryResult {
+  /** Normalized pass-style entry path that was written. */
+  path: string;
+  /** New GitHub blob sha returned after pushing the encrypted vault. */
+  sha: string;
+  /** Epoch milliseconds when the push succeeded. */
+  syncedAt: number;
+}
+
+/** Combine a primary service/issuer segment with an optional username/account segment. */
+export function buildEntryPath(primary: string, secondary?: string): string {
+  const p = primary.trim().replace(/^\/+|\/+$/g, '');
+  const s = (secondary ?? '').trim().replace(/^\/+|\/+$/g, '');
+  if (!p) return '';
+  return s ? `${p}/${s}` : p;
+}
+
 export function valueToString(v: unknown): string {
   if (typeof v === 'string') return v;
   if (typeof v === 'boolean') return v ? 'True' : 'False';

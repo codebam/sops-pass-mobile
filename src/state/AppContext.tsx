@@ -2,13 +2,216 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { AppState } from 'react-native';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { generateAgeKeyPair, isPqIdentity, recipientForIdentity, type AgeKeyPair } from '../lib/age';
-import { decryptSopsYaml } from '../lib/sops';
-import { fetchVaultFromGitHub } from '../lib/github';
-import { flattenVault, type Vault, type SyncConfig } from '../lib/types';
+import {
+  decryptSopsYaml,
+  encryptSopsYaml,
+  SopsError,
+  type DecryptedSops,
+  type SopsMetadata,
+} from '../lib/sops';
+import { fetchVaultFromGitHub, GitHubConflictError, pushVaultToGitHub } from '../lib/github';
+import { flattenVault, type AddEntryResult, type Vault, type SyncConfig } from '../lib/types';
 import * as store from '../lib/storage';
 import type { PersistedSettings } from '../lib/storage';
 
-export type { Vault } from '../lib/types';
+export type { AddEntryResult, Vault } from '../lib/types';
+
+export class DuplicateEntryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DuplicateEntryError';
+  }
+}
+
+export class VaultMutationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'VaultMutationError';
+  }
+}
+
+export interface DecryptedVaultState {
+  data: Record<string, unknown>;
+  metadata: SopsMetadata;
+  macVerified: boolean;
+}
+
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Parse and validate a pass-style vault entry path into non-empty key segments. */
+export function parseEntryPathSegments(rawPath: string): string[] {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new VaultMutationError('Entry path is required.');
+  }
+  const segments = trimmed.split('/');
+  if (segments.some((s) => s.trim().length === 0)) {
+    throw new VaultMutationError('Entry path cannot start or end with "/" or contain empty segments.');
+  }
+  const clean = segments.map((s) => s.trim());
+  if (clean[0] === 'sops') {
+    throw new VaultMutationError('Entry path cannot use the reserved top-level name "sops".');
+  }
+  for (const seg of clean) {
+    if (FORBIDDEN_PATH_SEGMENTS.has(seg)) {
+      throw new VaultMutationError(`Entry path contains a reserved segment "${seg}".`);
+    }
+  }
+  return clean;
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Uint8Array);
+}
+
+/**
+ * Return a copy of `tree` with a new leaf inserted at `rawPath`, creating intermediate
+ * objects as needed while preserving all existing siblings and non-target branches.
+ * Rejects duplicate paths and leaf/branch collisions with `DuplicateEntryError`.
+ */
+export function setVaultLeaf(
+  tree: Record<string, unknown>,
+  rawPath: string,
+  value: string,
+): { path: string; nextData: Record<string, unknown> } {
+  const segments = parseEntryPathSegments(rawPath);
+  const normalizedPath = segments.join('/');
+
+  const insertAt = (node: Record<string, unknown>, depth: number): Record<string, unknown> => {
+    const seg = segments[depth];
+    const hasOwn = Object.prototype.hasOwnProperty.call(node, seg);
+
+    if (depth === segments.length - 1) {
+      if (hasOwn) {
+        throw new DuplicateEntryError(`Entry "${normalizedPath}" already exists.`);
+      }
+      return { ...node, [seg]: value };
+    }
+
+    if (!hasOwn) {
+      return { ...node, [seg]: insertAt({}, depth + 1) };
+    }
+
+    const existing = node[seg];
+    if (!isPlainRecord(existing)) {
+      const prefix = segments.slice(0, depth + 1).join('/');
+      throw new DuplicateEntryError(
+        `Cannot add "${normalizedPath}" because "${prefix}" already exists as an entry.`,
+      );
+    }
+
+    return { ...node, [seg]: insertAt(existing, depth + 1) };
+  };
+
+  return { path: normalizedPath, nextData: insertAt(tree, 0) };
+}
+
+export interface AddEntryDeps {
+  locked: boolean;
+  identities: string[];
+  vault: Vault | null;
+  decrypted: DecryptedVaultState | null;
+  sync: SyncConfig;
+  token: string;
+  encrypt: typeof encryptSopsYaml;
+  decrypt: typeof decryptSopsYaml;
+  push: typeof pushVaultToGitHub;
+  writeCache: (encryptedText: string, meta: store.CachedVaultMeta) => void;
+  now?: () => number;
+}
+
+export interface AddEntryExecutionResult {
+  result: AddEntryResult;
+  nextVault: Vault;
+  nextDecrypted: DecryptedVaultState;
+  encryptedText: string;
+}
+
+/**
+ * Fail-closed vault mutation pipeline:
+ * 1. Require unlocked state, MAC-verified decrypted tree, and a known remote blob SHA.
+ * 2. Insert leaf without overwriting duplicates or mutating existing state.
+ * 3. Re-encrypt to existing age recipients and self-verify decrypt + MAC before upload.
+ * 4. Push to GitHub with exact blob SHA (aborting on SHA conflict without touching cache).
+ * 5. Write encrypted cache and return updated state only after remote push succeeds.
+ */
+export async function executeAddEntry(
+  deps: AddEntryDeps,
+  rawPath: string,
+  value: string,
+): Promise<AddEntryExecutionResult> {
+  if (deps.locked) {
+    throw new VaultMutationError('Vault is locked. Unlock before adding entries.');
+  }
+  if (deps.identities.length === 0) {
+    throw new VaultMutationError('No device key configured.');
+  }
+  if (!deps.vault || !deps.decrypted || deps.decrypted.macVerified !== true) {
+    throw new VaultMutationError('No verified vault is loaded. Sync with GitHub before adding entries.');
+  }
+  if (!deps.vault.sha || deps.vault.sha.trim().length === 0) {
+    throw new GitHubConflictError(
+      'Cannot save without a synced vault revision (SHA). Sync with GitHub first and try again.',
+    );
+  }
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new VaultMutationError('Entry value cannot be empty.');
+  }
+
+  const { path, nextData } = setVaultLeaf(deps.decrypted.data, rawPath, value);
+
+  let encryptedText: string;
+  try {
+    encryptedText = await deps.encrypt(nextData, deps.decrypted.metadata);
+  } catch (e) {
+    if (e instanceof SopsError) {
+      throw new VaultMutationError(`Encryption failed: ${e.message}`);
+    }
+    throw new VaultMutationError('Failed to encrypt updated vault.');
+  }
+
+  let verified: DecryptedSops;
+  try {
+    verified = await deps.decrypt(encryptedText, deps.identities);
+  } catch {
+    throw new VaultMutationError('Encrypted vault failed integrity verification before upload.');
+  }
+  if (verified.macVerified !== true) {
+    throw new VaultMutationError('Encrypted vault failed MAC verification before upload.');
+  }
+
+  const pushRes = await deps.push(deps.sync, deps.token, encryptedText, deps.vault.sha);
+
+  const syncedAt = (deps.now ?? Date.now)();
+  deps.writeCache(encryptedText, {
+    sha: pushRes.sha,
+    syncedAt,
+    syncKey: store.syncConfigKey(deps.sync),
+    etag: pushRes.etag,
+  });
+
+  const nextVault: Vault = {
+    entries: flattenVault(nextData),
+    lastModified: typeof verified.metadata.lastmodified === 'string' ? verified.metadata.lastmodified : undefined,
+    sopsVersion: typeof verified.metadata.version === 'string' ? verified.metadata.version : undefined,
+    sha: pushRes.sha,
+    syncedAt,
+    fromCache: false,
+  };
+
+  const nextDecrypted: DecryptedVaultState = {
+    data: nextData,
+    metadata: verified.metadata,
+    macVerified: true,
+  };
+
+  return {
+    result: { path, sha: pushRes.sha, syncedAt },
+    nextVault,
+    nextDecrypted,
+    encryptedText,
+  };
+}
 
 export type CacheDecryptor = 'primary' | 'fallback' | 'none' | 'no-cache';
 
@@ -116,6 +319,7 @@ interface AppApi {
   token: string;
   vault: Vault | null;
   syncing: boolean;
+  saving: boolean;
   syncError: string | null;
   locked: boolean;
 
@@ -128,6 +332,7 @@ interface AppApi {
   updateSyncConfig(sync: Partial<SyncConfig>): Promise<void>;
   updateToken(token: string): Promise<void>;
   refresh(): Promise<void>;
+  addEntry(path: string, value: string): Promise<AddEntryResult>;
   unlock(): Promise<boolean>;
   lockNow(): void;
   wipe(): Promise<void>;
@@ -151,6 +356,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [token, setToken] = useState('');
   const [vault, setVault] = useState<Vault | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [locked, setLocked] = useState(false);
 
@@ -167,9 +373,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   fallbackIdentityRef.current = fallbackIdentity;
   const vaultRef = useRef<Vault | null>(vault);
   vaultRef.current = vault;
+  const decryptedStateRef = useRef<DecryptedVaultState | null>(null);
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
   const syncingRef = useRef(false);
+  const writingRef = useRef(false);
   const vaultGenRef = useRef(0);
   const nextRefreshIdRef = useRef(0);
   const activeRefreshIdRef = useRef(0);
@@ -177,6 +385,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const applyVault = useCallback((next: Vault | null) => {
     vaultRef.current = next;
+    if (next === null) decryptedStateRef.current = null;
     if (mountedRef.current) setVault(next);
   }, []);
 
@@ -196,13 +405,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // SPM-01 caller defense: refuse to expose unverified plaintext.
         if (dec.macVerified !== true) return;
 
+        const cachedMeta = store.readCachedVaultMeta();
+        const metaMatches = cachedMeta && cachedMeta.syncKey === store.syncConfigKey(settingsRef.current.sync);
+
+        decryptedStateRef.current = {
+          data: dec.data,
+          metadata: dec.metadata,
+          macVerified: true,
+        };
         applyVault({
           entries: flattenVault(dec.data),
           lastModified: typeof dec.metadata.lastmodified === 'string' ? dec.metadata.lastmodified : undefined,
           sopsVersion: typeof dec.metadata.version === 'string' ? dec.metadata.version : undefined,
-          sha: '',
+          sha: metaMatches ? cachedMeta.sha : '',
           // SPM-12: do not fabricate a cache freshness timestamp when storage lacks metadata.
-          syncedAt: 0,
+          syncedAt: metaMatches ? cachedMeta.syncedAt : 0,
           fromCache: true,
         });
         if (fbId && primaryRec && dec.usedRecipient === primaryRec) {
@@ -490,7 +707,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refresh = useCallback(async () => {
     const id = identityRef.current;
-    if (!id || lockedRef.current || syncingRef.current) return;
+    if (!id || lockedRef.current || syncingRef.current || writingRef.current) return;
     const gen = vaultGenRef.current;
     const myRefreshId = ++nextRefreshIdRef.current;
     activeRefreshIdRef.current = myRefreshId;
@@ -502,7 +719,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       !mountedRef.current || gen !== vaultGenRef.current || lockedRef.current || identityRef.current !== id;
 
     try {
-      const { text, sha } = await fetchVaultFromGitHub(settingsRef.current.sync, tokenRef.current);
+      const { text, sha, etag } = await fetchVaultFromGitHub(settingsRef.current.sync, tokenRef.current);
       if (isStale()) return;
 
       const fbId = fallbackIdentityRef.current;
@@ -515,15 +732,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         throw new Error('SOPS integrity check failed: missing or unverified MAC');
       }
 
+      const syncedAt = Date.now();
+      decryptedStateRef.current = {
+        data: dec.data,
+        metadata: dec.metadata,
+        macVerified: true,
+      };
       applyVault({
         entries: flattenVault(dec.data),
         lastModified: typeof dec.metadata.lastmodified === 'string' ? dec.metadata.lastmodified : undefined,
         sopsVersion: typeof dec.metadata.version === 'string' ? dec.metadata.version : undefined,
         sha,
-        syncedAt: Date.now(),
+        syncedAt,
         fromCache: false,
       });
-      store.writeCachedVault(text);
+      store.writeCachedVault(text, {
+        sha,
+        syncedAt,
+        syncKey: store.syncConfigKey(settingsRef.current.sync),
+        etag,
+      });
 
       // Once the primary key decrypts the synced vault, automatically retire the fallback key.
       if (fbId && recipientRef.current && dec.usedRecipient === recipientRef.current) {
@@ -546,6 +774,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
   }, [applyVault]);
+
+  const addEntry = useCallback(
+    async (rawPath: string, value: string): Promise<AddEntryResult> => {
+      if (lockedRef.current) {
+        throw new VaultMutationError('Vault is locked. Unlock before adding entries.');
+      }
+      if (syncingRef.current || writingRef.current) {
+        throw new VaultMutationError('Sync or save already in progress. Please wait and try again.');
+      }
+
+      const id = identityRef.current;
+      const fbId = fallbackIdentityRef.current;
+      const ids = id ? (fbId ? [id, fbId] : [id]) : [];
+      const gen = vaultGenRef.current;
+      const isStale = () =>
+        !mountedRef.current || gen !== vaultGenRef.current || lockedRef.current || identityRef.current !== id;
+
+      writingRef.current = true;
+      if (mountedRef.current) setSaving(true);
+      try {
+        const execResult = await executeAddEntry(
+          {
+            locked: lockedRef.current,
+            identities: ids,
+            vault: vaultRef.current,
+            decrypted: decryptedStateRef.current,
+            sync: settingsRef.current.sync,
+            token: tokenRef.current,
+            encrypt: encryptSopsYaml,
+            decrypt: decryptSopsYaml,
+            push: pushVaultToGitHub,
+            writeCache: (encryptedText, meta) => {
+              store.writeCachedVault(encryptedText, meta);
+            },
+          },
+          rawPath,
+          value,
+        );
+        if (!isStale()) {
+          decryptedStateRef.current = execResult.nextDecrypted;
+          applyVault(execResult.nextVault);
+          setSyncError(null);
+        }
+        return execResult.result;
+      } finally {
+        writingRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      }
+    },
+    [applyVault],
+  );
 
   const unlock = useCallback((): Promise<boolean> => {
     if (unlockInFlightRef.current) return unlockInFlightRef.current;
@@ -625,6 +904,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       token,
       vault,
       syncing,
+      saving,
       syncError,
       locked,
       generateKey,
@@ -636,6 +916,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updateSyncConfig,
       updateToken,
       refresh,
+      addEntry,
       unlock,
       lockNow,
       wipe,
@@ -651,6 +932,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       token,
       vault,
       syncing,
+      saving,
       syncError,
       locked,
       generateKey,
@@ -662,6 +944,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updateSyncConfig,
       updateToken,
       refresh,
+      addEntry,
       unlock,
       lockNow,
       wipe,

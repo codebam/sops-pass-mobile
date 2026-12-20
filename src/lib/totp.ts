@@ -162,3 +162,136 @@ export function totp(params: OtpauthParams, nowMs: number = Date.now()): TotpRes
   const secondsRemaining = params.period - elapsed;
   return { code, secondsRemaining, period: params.period, digits: params.digits };
 }
+
+/**
+ * Validate and normalize a user-entered base32 TOTP secret (strips spaces/hyphens,
+ * uppercases, strips valid trailing `=` padding). Throws `InvalidTotpSecretError`
+ * without echoing the secret value.
+ */
+export function normalizeTotpSecret(raw: string): string {
+  const normalized = raw.replace(/[\s-]/g, '').toUpperCase();
+  if (!tryDecodeBase32(normalized)) {
+    throw new InvalidTotpSecretError('Invalid base32 TOTP secret (use letters A–Z and digits 2–7).');
+  }
+  return normalized.replace(/=+$/, '');
+}
+
+export interface BuildOtpauthInput {
+  secret: string;
+  issuer?: string;
+  account?: string;
+  digits?: number;
+  period?: number;
+  algorithm?: OtpauthParams['algorithm'] | string;
+}
+
+/**
+ * Construct a canonical `otpauth://totp/...` URI from manual or scanned TOTP fields.
+ * Validates the base32 secret via `normalizeTotpSecret` (throws `InvalidTotpSecretError`
+ * without leaking the secret) and enforces supported digits/period/algorithm bounds.
+ */
+export function buildOtpauthUri(input: BuildOtpauthInput): string {
+  const secret = normalizeTotpSecret(input.secret);
+
+  const digits = input.digits ?? 6;
+  if (!Number.isSafeInteger(digits) || digits < 6 || digits > 10) {
+    throw new Error('TOTP digits must be an integer between 6 and 10.');
+  }
+
+  const period = input.period ?? 30;
+  if (!Number.isSafeInteger(period) || period <= 0) {
+    throw new Error('TOTP period must be a positive integer number of seconds.');
+  }
+
+  const algorithm = normalizeAlgorithm(input.algorithm);
+  if (!algorithm) {
+    throw new Error('Unsupported TOTP algorithm (use SHA1, SHA256, or SHA512).');
+  }
+
+  const issuer = (input.issuer ?? '').trim();
+  const account = (input.account ?? '').trim();
+  let labelSegment: string;
+  if (issuer && account) {
+    labelSegment = `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}`;
+  } else if (issuer) {
+    labelSegment = encodeURIComponent(issuer);
+  } else if (account) {
+    labelSegment = encodeURIComponent(account);
+  } else {
+    labelSegment = 'account';
+  }
+
+  const queryParts: string[] = [`secret=${secret}`];
+  if (issuer) queryParts.push(`issuer=${encodeURIComponent(issuer)}`);
+  queryParts.push(`algorithm=${algorithm}`);
+  queryParts.push(`digits=${digits}`);
+  queryParts.push(`period=${period}`);
+
+  return `otpauth://totp/${labelSegment}?${queryParts.join('&')}`;
+}
+
+export interface ScannedTotpEntry {
+  /** Suggested pass-style vault path (`issuer/account`, `issuer`, or `account`). */
+  path: string;
+  /** Canonical `otpauth://totp/...` URI ready to be stored as the vault entry value. */
+  uri: string;
+  issuer?: string;
+  account: string;
+  digits: number;
+  period: number;
+  algorithm: OtpauthParams['algorithm'];
+}
+
+function sanitizeDerivedSegment(s: string): string {
+  return s.trim().replace(/\//g, '-');
+}
+
+/**
+ * Parse a scanned QR payload with `parseOtpauth` and map it to a preview + canonical
+ * vault entry. Returns `null` for non-`otpauth://totp/...` or malformed QR codes.
+ */
+export function mapScannedOtpauthToEntry(rawQr: string): ScannedTotpEntry | null {
+  const parsed = parseOtpauth(rawQr);
+  if (!parsed) return null;
+
+  let issuer = parsed.issuer?.trim() || undefined;
+  let account = parsed.label.trim();
+
+  if (!issuer && account.includes(':')) {
+    const idx = account.indexOf(':');
+    const prefix = account.slice(0, idx).trim();
+    const rest = account.slice(idx + 1).trim();
+    if (prefix) {
+      issuer = prefix;
+      account = rest;
+    }
+  } else if (issuer && account.toLowerCase() === issuer.toLowerCase()) {
+    account = '';
+  }
+
+  const pathIssuer = issuer ? sanitizeDerivedSegment(issuer) : '';
+  const pathAccount = account ? sanitizeDerivedSegment(account) : '';
+  const path =
+    pathIssuer && pathAccount
+      ? `${pathIssuer}/${pathAccount}`
+      : pathIssuer || pathAccount;
+
+  const uri = buildOtpauthUri({
+    secret: parsed.secret,
+    issuer,
+    account,
+    digits: parsed.digits,
+    period: parsed.period,
+    algorithm: parsed.algorithm,
+  });
+
+  return {
+    path,
+    uri,
+    issuer,
+    account,
+    digits: parsed.digits,
+    period: parsed.period,
+    algorithm: parsed.algorithm,
+  };
+}
