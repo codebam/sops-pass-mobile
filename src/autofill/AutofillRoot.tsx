@@ -1,3 +1,4 @@
+import * as LocalAuthentication from 'expo-local-authentication';
 import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -14,6 +15,7 @@ import {
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import {
   extractAutofillPayload,
+  isKnownBrowserPackage,
   rankAutofillEntries,
   type MatchKind,
   type RankedCredential,
@@ -43,7 +45,7 @@ function matchLabel(kind: MatchKind): string | null {
   }
 }
 
-export function AutofillRoot() {
+export function AutofillRoot(props?: { sessionId?: string }) {
   useEffect(() => {
     if (Platform.OS !== 'web') void SystemUI.setBackgroundColorAsync(colors.bg);
   }, []);
@@ -52,59 +54,105 @@ export function AutofillRoot() {
     <SafeAreaProvider>
       <AppProvider>
         <StatusBar style="light" />
-        <AutofillPicker />
+        <AutofillPicker sessionId={props?.sessionId ?? null} />
       </AppProvider>
     </SafeAreaProvider>
   );
 }
 
-function AutofillPicker() {
+function AutofillPicker({ sessionId }: { sessionId: string | null }) {
   const app = useApp();
   const [request, setRequest] = useState<AutofillRequestInfo | null>(null);
   const [query, setQuery] = useState('');
   const [errorNote, setErrorNote] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [sessionUnlocked, setSessionUnlocked] = useState(false);
+  const authInFlight = useRef(false);
   const autoUnlockAttempted = useRef(false);
   const autoSyncAttempted = useRef(false);
 
+  const isLocked = app.locked || !sessionUnlocked;
+
   useEffect(() => {
     let mounted = true;
-    void getAutofillRequest().then((req) => {
+    void getAutofillRequest(sessionId).then((req) => {
       if (mounted) setRequest(req);
     });
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      void cancelAutofill();
+      void cancelAutofill(sessionId).catch(() => {});
       return true;
     });
     return () => sub.remove();
-  }, []);
+  }, [sessionId]);
 
-  // Automatically trigger biometric/device-credential unlock once when locked.
-  useEffect(() => {
-    if (app.ready && app.identity && app.locked && !autoUnlockAttempted.current) {
-      autoUnlockAttempted.current = true;
-      void app.unlock();
+  const authenticateForAutofill = useCallback(async (): Promise<boolean> => {
+    if (authInFlight.current) return false;
+    authInFlight.current = true;
+    try {
+      const level = await LocalAuthentication.getEnrolledLevelAsync();
+      if (level === LocalAuthentication.SecurityLevel.NONE) {
+        if (app.locked) {
+          const ok = await app.unlock();
+          if (ok) setSessionUnlocked(true);
+          return ok;
+        }
+        setSessionUnlocked(true);
+        return true;
+      }
+      if (
+        app.locked &&
+        (level === LocalAuthentication.SecurityLevel.BIOMETRIC_WEAK ||
+          level === LocalAuthentication.SecurityLevel.BIOMETRIC_STRONG)
+      ) {
+        const ok = await app.unlock();
+        if (ok) setSessionUnlocked(true);
+        return ok;
+      }
+      const res = await LocalAuthentication.authenticateAsync({
+        promptMessage: 'Unlock sops-pass',
+        cancelLabel: 'Cancel',
+        disableDeviceFallback: false,
+      });
+      if (!res.success) return false;
+      if (app.locked) {
+        await app.unlock();
+      }
+      setSessionUnlocked(true);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      authInFlight.current = false;
     }
-  }, [app.ready, app.identity, app.locked, app.unlock]);
+  }, [app.locked, app.unlock]);
+
+  // Always require biometric/device-credential auth once per autofill session,
+  // even when lockEnabled is false (the suggestion title is "Unlock sops-pass").
+  useEffect(() => {
+    if (app.ready && app.identity && isLocked && !autoUnlockAttempted.current) {
+      autoUnlockAttempted.current = true;
+      void authenticateForAutofill();
+    }
+  }, [app.ready, app.identity, isLocked, authenticateForAutofill]);
 
   // If unlocked and we have an identity but no cached vault yet, try syncing once.
   useEffect(() => {
-    if (app.ready && app.identity && !app.locked && !app.vault && !app.syncing && !autoSyncAttempted.current) {
+    if (app.ready && app.identity && !isLocked && !app.vault && !app.syncing && !autoSyncAttempted.current) {
       autoSyncAttempted.current = true;
       void app.refresh();
     }
-  }, [app.ready, app.identity, app.locked, app.vault, app.syncing, app.refresh]);
+  }, [app.ready, app.identity, isLocked, app.vault, app.syncing, app.refresh]);
 
   const onCancel = useCallback(() => {
-    void cancelAutofill();
-  }, []);
+    void cancelAutofill(sessionId).catch(() => {});
+  }, [sessionId]);
 
   const ranked = useMemo(() => {
     const entries = app.vault?.entries ?? [];
@@ -159,16 +207,32 @@ function AutofillPicker() {
 
       setSubmitting(true);
       try {
-        await completeAutofill(payload.username, payload.password, payload.otp);
+        await completeAutofill(
+          req?.sessionId ?? sessionId,
+          payload.username,
+          payload.password,
+          payload.otp,
+        );
       } catch (e) {
         setSubmitting(false);
         setErrorNote(e instanceof Error ? e.message : String(e));
       }
     },
-    [request, submitting],
+    [request, sessionId, submitting],
   );
 
-  const targetLabel = request?.webDomain || request?.appPackage || 'Autofill request';
+  const isKnownBrowser = isKnownBrowserPackage(request?.appPackage);
+  const isInsecureHttp = request?.webScheme?.toLowerCase() === 'http';
+  const displayDomain = request?.webDomain
+    ? isInsecureHttp
+      ? `http://${request.webDomain}`
+      : request.webDomain
+    : null;
+  const showAppPackage = Boolean(request?.appPackage) && (!request?.webDomain || !isKnownBrowser);
+  const targetLabel =
+    displayDomain && showAppPackage && request?.appPackage
+      ? `${displayDomain} (${request.appPackage})`
+      : displayDomain || request?.appPackage || 'Autofill request';
 
   if (!app.ready) {
     return (
@@ -211,7 +275,7 @@ function AutofillPicker() {
     );
   }
 
-  if (app.locked) {
+  if (isLocked) {
     return (
       <Screen>
         <Header
@@ -233,7 +297,7 @@ function AutofillPicker() {
             Authenticate to autofill credentials for {targetLabel}.
           </Text>
           <View style={{ flexDirection: 'row', gap: space.sm }}>
-            <Button title="Unlock" onPress={() => void app.unlock()} />
+            <Button title="Unlock" onPress={() => void authenticateForAutofill()} />
             <Button title="Cancel" kind="secondary" onPress={onCancel} />
           </View>
         </View>
@@ -252,14 +316,27 @@ function AutofillPicker() {
       />
 
       <View style={styles.contextRow}>
-        {request?.webDomain ? <Badge text={request.webDomain} tone="accent" /> : null}
-        {!request?.webDomain && request?.appPackage ? (
-          <Badge text={request.appPackage} tone="accent" />
+        {displayDomain ? (
+          <Badge text={displayDomain} tone={isInsecureHttp ? 'danger' : 'accent'} />
+        ) : null}
+        {showAppPackage && request?.appPackage ? (
+          <Badge text={request.appPackage} tone={displayDomain ? 'warn' : 'accent'} />
         ) : null}
         {request?.hasUsername ? <Badge text="username" tone="dim" /> : null}
         {request?.hasPassword ? <Badge text="password" tone="dim" /> : null}
         {request?.hasOtp ? <Badge text="TOTP" tone="ok" /> : null}
       </View>
+
+      {isInsecureHttp && request?.webDomain ? (
+        <View style={{ paddingHorizontal: space.lg, paddingBottom: space.sm }}>
+          <Card style={{ borderColor: colors.danger, padding: space.md, marginBottom: 0 }}>
+            <Note tone="danger">
+              Insecure HTTP connection — credentials sent to {request.webDomain} may be exposed in
+              plaintext.
+            </Note>
+          </Card>
+        </View>
+      ) : null}
 
       {errorNote ? (
         <View style={{ paddingHorizontal: space.lg, paddingBottom: space.sm }}>

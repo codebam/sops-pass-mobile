@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   extractAutofillPayload,
   getRegistrableDomain,
+  isKnownBrowserPackage,
   normalizeDomain,
   parseAppPackage,
   parseVaultEntry,
@@ -15,6 +16,9 @@ describe('autofill domain & package helpers', () => {
     expect(normalizeDomain('http://login.example.co.uk/auth')).toBe('login.example.co.uk');
     expect(normalizeDomain('api.service.io:8443')).toBe('api.service.io');
     expect(normalizeDomain('user@mail.riseup.net')).toBe('mail.riseup.net');
+    expect(normalizeDomain('https://evil.com\\@github.com')).toBe('evil.com');
+    expect(normalizeDomain('evil.com\\@github.com')).toBe('evil.com');
+    expect(normalizeDomain('\\@github.com')).toBeNull();
     expect(normalizeDomain('not-a-domain')).toBeNull();
     expect(normalizeDomain('secrets.yaml')).toBeNull();
     expect(normalizeDomain('')).toBeNull();
@@ -26,6 +30,14 @@ describe('autofill domain & package helpers', () => {
     expect(getRegistrableDomain('gist.github.com')).toBe('github.com');
     expect(getRegistrableDomain('a.b.example.co.uk')).toBe('example.co.uk');
     expect(getRegistrableDomain('auth.service.com.au')).toBe('service.com.au');
+    expect(getRegistrableDomain('alice.github.io')).toBe('alice.github.io');
+    expect(getRegistrableDomain('sub.alice.github.io')).toBe('alice.github.io');
+    expect(getRegistrableDomain('alice.gitlab.io')).toBe('alice.gitlab.io');
+    expect(getRegistrableDomain('site.pages.dev')).toBe('site.pages.dev');
+    expect(getRegistrableDomain('app.vercel.app')).toBe('app.vercel.app');
+    expect(getRegistrableDomain('app.netlify.app')).toBe('app.netlify.app');
+    expect(getRegistrableDomain('tail123.ts.net')).toBe('tail123.ts.net');
+    expect(getRegistrableDomain('s3.amazonaws.com')).toBe('s3.amazonaws.com');
   });
 
   it('derives reverse-DNS domains and tokens from Android package names', () => {
@@ -124,6 +136,40 @@ describe('parseVaultEntry', () => {
     });
     expect(parsed.password).toBeNull();
     expect(parsed.otpUri).toBe('otpauth://totp/Acme:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Acme');
+  });
+
+  it('parses line-1 key:value entries without turning username into password', () => {
+    const a = parseVaultEntry({
+      path: 'example.com/alice',
+      value: 'username: alice\npassword: hunter2\notpauth://totp/X:y?secret=JBSWY3DPEHPK3PXP\n',
+    });
+    expect(a.username).toBe('alice');
+    expect(a.password).toBe('hunter2');
+    expect(a.otpUri).toBe('otpauth://totp/X:y?secret=JBSWY3DPEHPK3PXP');
+
+    const b = parseVaultEntry({
+      path: 'infra/api',
+      value: 'url: https://api.example.org\nuser: bob\npass: s3cr3t\n',
+    });
+    expect(b.domain).toBe('api.example.org');
+    expect(b.username).toBe('bob');
+    expect(b.password).toBe('s3cr3t');
+
+    const c = parseVaultEntry({
+      path: 'example.com/otp-only',
+      value: 'username: alice\notpauth://totp/X:y?secret=JBSWY3DPEHPK3PXP',
+    });
+    expect(c.username).toBe('alice');
+    expect(c.password).toBeNull();
+    expect(c.otpUri).toBe('otpauth://totp/X:y?secret=JBSWY3DPEHPK3PXP');
+
+    // A regular password containing a colon stays intact when line 1 is not a known KV key.
+    const d = parseVaultEntry({
+      path: 'example.com/colon',
+      value: 'my:colon:password\nusername: alice',
+    });
+    expect(d.password).toBe('my:colon:password');
+    expect(d.username).toBe('alice');
   });
 
   it('extracts live TOTP code in extractAutofillPayload when includeOtp is true', () => {
@@ -298,5 +344,68 @@ describe('rankAutofillEntries', () => {
     expect(vanadiumEasyweb[1].matchKind).toBe('exact-domain');
     expect(vanadiumEasyweb[2].matchKind).toBe('exact-domain');
     expect(vanadiumEasyweb[3].score).toBe(0);
+  });
+
+  it('does not cross-match unrelated tenants on shared hosting suffixes (SPM-14)', () => {
+    const entries: VaultEntry[] = [
+      { path: 'alice.github.io/alice', value: 'gh-pages-pw' },
+      { path: 'sub.alice.github.io/alice', value: 'gh-sub-pw' },
+      { path: 'svc1.tail123.ts.net/admin', value: 'ts-pw' },
+      { path: 'app1.us-east-1.amazonaws.com/root', value: 'aws-pw' },
+      { path: 'team-a.vercel.app/admin', value: 'vercel-pw' },
+    ];
+
+    const ghOther = rankAutofillEntries(entries, { webDomain: 'bob.github.io' });
+    expect(ghOther.every((r) => r.score === 0)).toBe(true);
+
+    const ghSub = rankAutofillEntries(entries, { webDomain: 'alice.github.io' });
+    expect(ghSub[0].credential.path).toBe('alice.github.io/alice');
+    expect(ghSub[0].matchKind).toBe('exact-domain');
+    expect(ghSub[1].credential.path).toBe('sub.alice.github.io/alice');
+    expect(ghSub[1].matchKind).toBe('subdomain');
+
+    const tsOther = rankAutofillEntries(entries, { webDomain: 'svc2.tail123.ts.net' });
+    expect(tsOther.every((r) => r.score === 0)).toBe(true);
+
+    const tsExact = rankAutofillEntries(entries, { webDomain: 'svc1.tail123.ts.net' });
+    expect(tsExact[0].credential.path).toBe('svc1.tail123.ts.net/admin');
+    expect(tsExact[0].matchKind).toBe('exact-domain');
+    expect(tsExact[1].score).toBe(0);
+
+    const awsOther = rankAutofillEntries(entries, { webDomain: 'app2.us-east-1.amazonaws.com' });
+    expect(awsOther.every((r) => r.score === 0)).toBe(true);
+
+    const vercelOther = rankAutofillEntries(entries, { webDomain: 'team-b.vercel.app' });
+    expect(vercelOther.every((r) => r.score === 0)).toBe(true);
+  });
+
+  it('rejects backslash-@ domain confusion and bare shared suffix matching (SPM-14)', () => {
+    const entries: VaultEntry[] = [
+      { path: 'github.com/codebam', value: 'gh-pw' },
+    ];
+    const confused = rankAutofillEntries(entries, { webDomain: 'https://evil.com\\@github.com' });
+    expect(confused[0].score).toBe(0);
+    expect(confused[0].matchKind).toBe('none');
+
+    const bareSuffix = rankAutofillEntries(entries, { webDomain: 'github.io' });
+    expect(bareSuffix[0].score).toBe(0);
+    expect(bareSuffix[0].matchKind).toBe('none');
+  });
+
+  it('does not trigger 3-char substring false positives like app.com -> apple.com (SPM-14)', () => {
+    const entries: VaultEntry[] = [
+      { path: 'apple.com/me', value: 'apple-pw' },
+      { path: 'notes/my-app-token', value: 'app-pw' },
+    ];
+    const ranked = rankAutofillEntries(entries, { webDomain: 'app.com' });
+    expect(ranked.every((r) => r.score === 0)).toBe(true);
+    expect(ranked.every((r) => r.matchKind === 'none')).toBe(true);
+  });
+
+  it('identifies known browser packages accurately', () => {
+    expect(isKnownBrowserPackage('com.android.chrome')).toBe(true);
+    expect(isKnownBrowserPackage('ORG.MOZILLA.FIREFOX')).toBe(true);
+    expect(isKnownBrowserPackage('com.evil.webview')).toBe(false);
+    expect(isKnownBrowserPackage(null)).toBe(false);
   });
 });

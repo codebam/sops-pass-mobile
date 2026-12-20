@@ -19,11 +19,13 @@ class AutofillBridgeModule(
   override fun getName(): String = "SopsPassAutofill"
 
   @ReactMethod
-  fun getRequest(promise: Promise) {
-    val req = AutofillActivity.currentRequest()
+  fun getRequest(sessionId: String?, promise: Promise) {
+    val req = AutofillActivity.requestForSession(sessionId)
     val map = Arguments.createMap().apply {
       putBoolean("active", req != null)
+      if (req != null && !sessionId.isNullOrBlank()) putString("sessionId", sessionId) else putNull("sessionId")
       if (req?.webDomain != null) putString("webDomain", req.webDomain) else putNull("webDomain")
+      if (req?.webScheme != null) putString("webScheme", req.webScheme) else putNull("webScheme")
       if (req?.appPackage != null) putString("appPackage", req.appPackage) else putNull("appPackage")
       putBoolean("hasUsername", req?.usernameId != null)
       putBoolean("hasPassword", req?.passwordId != null)
@@ -33,15 +35,31 @@ class AutofillBridgeModule(
   }
 
   @ReactMethod
-  fun complete(username: String?, password: String?, otp: String?, promise: Promise) {
-    AutofillActivity.completeActive(username, password, otp)
-    promise.resolve(null)
+  fun complete(sessionId: String?, username: String?, password: String?, otp: String?, promise: Promise) {
+    AutofillActivity.completeSession(sessionId, username, password, otp) { ok, errorCode ->
+      if (ok) {
+        promise.resolve(null)
+      } else {
+        promise.reject(
+          errorCode ?: "AUTOFILL_COMPLETE_FAILED",
+          "Autofill completion failed: ${errorCode ?: "unknown"}",
+        )
+      }
+    }
   }
 
   @ReactMethod
-  fun cancel(promise: Promise) {
-    AutofillActivity.cancelActive()
-    promise.resolve(null)
+  fun cancel(sessionId: String?, promise: Promise) {
+    AutofillActivity.cancelSession(sessionId) { ok, errorCode ->
+      if (ok) {
+        promise.resolve(null)
+      } else {
+        promise.reject(
+          errorCode ?: "AUTOFILL_CANCEL_FAILED",
+          "Autofill cancel failed: ${errorCode ?: "unknown"}",
+        )
+      }
+    }
   }
 
   @ReactMethod
