@@ -95,17 +95,21 @@ interface DecodedIdentity {
 }
 
 /** Decode an `AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...` string to its 32-byte key/seed. */
-function decodeIdentity(raw: string): DecodedIdentity {
+function decodeIdentity(raw: unknown): DecodedIdentity {
+  if (typeof raw !== 'string') {
+    throw new Error('invalid age identity (expected AGE-SECRET-KEY-PQ-1... or AGE-SECRET-KEY-1...)');
+  }
   const trimmed = raw.trim();
   const upper = trimmed.toUpperCase();
   if (upper.startsWith('AGE-SECRET-KEY-PQ-1')) {
     let res: { prefix: string; words: number[] };
+    let bytes: Uint8Array;
     try {
       res = bech32.decode(trimmed as `${string}1${string}`, BECH32_PQ_LIMIT);
+      bytes = Uint8Array.from(bech32.fromWords(res.words));
     } catch {
       throw new Error('invalid age PQ identity (expected AGE-SECRET-KEY-PQ-1...)');
     }
-    const bytes = Uint8Array.from(bech32.fromWords(res.words));
     if (res.prefix.toUpperCase() !== 'AGE-SECRET-KEY-PQ-' || bytes.length !== 32) {
       throw new Error('invalid age PQ identity (expected AGE-SECRET-KEY-PQ-1...)');
     }
