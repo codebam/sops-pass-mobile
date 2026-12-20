@@ -47,5 +47,10 @@
     "fixtures": "bash scripts/make-fixtures.sh",
     "smoke": "node scripts/smoke-web.mjs"
   },
+  "overrides": {
+    "@expo/fingerprint": {
+      "minimatch": "^11.0.19"
+    }
+  },
   "private": true
 }
