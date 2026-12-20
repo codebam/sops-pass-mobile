@@ -1,9 +1,9 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { AppState, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useApp } from '../state/AppContext';
-import { findOtpauthUri, parseOtpauth, totp } from '../lib/totp';
-import { Badge, Button, Card, CopyButton, Header, Mono, Note, Screen } from '../ui/kit';
+import { findOtpauthUri, parseOtpauth, totp, type OtpauthParams, type TotpResult } from '../lib/totp';
+import { Badge, Button, Card, clearCopiedSecret, CLIPBOARD_CLEAR_MS, CopyButton, Header, Mono, Note, Screen } from '../ui/kit';
 import { colors, radii, space, type as typography } from '../ui/theme';
 
 export default function EntryScreen() {
@@ -16,20 +16,52 @@ export default function EntryScreen() {
   const [revealed, setRevealed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
-  const otp = useMemo(() => {
-    if (!entry) return null;
-    const uri = findOtpauthUri(entry.value);
-    return uri ? parseOtpauth(uri) : null;
-  }, [entry]);
+  useEffect(() => {
+    if (app.locked) {
+      setRevealed(false);
+      void clearCopiedSecret();
+    }
+  }, [app.locked]);
 
   useEffect(() => {
-    if (!otp) return;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') setRevealed(false);
+    });
+    return () => sub.remove();
+  }, []);
+
+  const otpState = useMemo((): { params: OtpauthParams | null; error: string | null } => {
+    if (!entry) return { params: null, error: null };
+    const uri = findOtpauthUri(entry.value);
+    if (!uri) return { params: null, error: null };
+    try {
+      const parsed = parseOtpauth(uri);
+      if (!parsed) return { params: null, error: 'Unsupported or invalid otpauth:// URI in this entry.' };
+      return { params: parsed, error: null };
+    } catch (e) {
+      return { params: null, error: `Invalid OTP configuration: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  }, [entry]);
+  const otp = otpState.params;
+
+  const totpState = useMemo((): { result: TotpResult | null; error: string | null } => {
+    if (!otp) return { result: null, error: otpState.error };
+    try {
+      return { result: totp(otp, now), error: null };
+    } catch (e) {
+      return { result: null, error: `Unable to generate TOTP code: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  }, [otp, otpState.error, now]);
+  const totpRes = totpState.result;
+  const otpError = totpState.error;
+
+  useEffect(() => {
+    if (!otp || otpError) return;
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [otp]);
+  }, [otp, otpError]);
 
-  const autoClear = app.settings.autoClearClipboard ? 45_000 : undefined;
-  const totpRes = otp ? totp(otp, now) : null;
+  const autoClear = app.settings.autoClearClipboard ? CLIPBOARD_CLEAR_MS : undefined;
 
   if (!entry) {
     return (
@@ -47,20 +79,38 @@ export default function EntryScreen() {
 
   const masked = '•'.repeat(Math.min(Math.max(entry.value.replace(/\n/g, '').length, 4), 20));
   const isMultiline = entry.value.includes('\n');
+  const firstLine = entry.value.split(/\r?\n/)[0] ?? '';
+  const firstLineTrimmed = firstLine.trim();
+  const hasPasswordLine =
+    firstLineTrimmed.length > 0 && !firstLineTrimmed.toLowerCase().startsWith('otpauth://');
 
   return (
     <Screen>
       <Header title={entry.path} subtitle={isMultiline ? 'multiline entry' : undefined} onBack={() => router.back()} />
       <ScrollView contentContainerStyle={{ padding: space.lg, paddingTop: 0 }}>
-        {totpRes && otp ? (
+        {otpError ? (
+          <Card style={{ borderColor: colors.danger }}>
+            <Text style={[typography.label, { color: colors.danger, marginBottom: space.xs }]}>One-time code</Text>
+            <Note tone="danger">{otpError}</Note>
+          </Card>
+        ) : totpRes && otp ? (
           <Card style={{ alignItems: 'center' }}>
             <Text style={typography.label}>One-time code {otp.issuer ? `· ${otp.issuer}` : ''}</Text>
-            <Text style={styles.otp}>{totpRes.code.slice(0, Math.ceil(totpRes.digits / 2)) + ' ' + totpRes.code.slice(Math.ceil(totpRes.digits / 2))}</Text>
-            <View style={styles.progressTrack}>
+            <Text
+              style={styles.otp}
+              accessibilityLabel={`One-time code ${totpRes.code.split('').join(' ')}`}
+            >
+              {totpRes.code.slice(0, Math.ceil(totpRes.digits / 2)) + ' ' + totpRes.code.slice(Math.ceil(totpRes.digits / 2))}
+            </Text>
+            <View
+              style={styles.progressTrack}
+              accessibilityRole="progressbar"
+              accessibilityValue={{ min: 0, max: totpRes.period, now: totpRes.secondsRemaining }}
+            >
               <View style={[styles.progressFill, { width: `${(totpRes.secondsRemaining / totpRes.period) * 100}%` }]} />
             </View>
             <Text style={{ ...typography.subtitle, marginTop: space.sm }}>expires in {totpRes.secondsRemaining}s</Text>
-            <CopyButton value={totpRes.code} label="Copy code" small style={{ marginTop: space.md }} />
+            <CopyButton value={totpRes.code} label="Copy code" autoClearMs={autoClear} small style={{ marginTop: space.md }} />
           </Card>
         ) : null}
 
@@ -73,12 +123,29 @@ export default function EntryScreen() {
             {revealed ? (
               <Mono>{entry.value}</Mono>
             ) : (
-              <Text style={{ ...typography.mono, letterSpacing: 1 }}>{masked}</Text>
+              <Text style={{ ...typography.mono, letterSpacing: 1 }} accessibilityLabel="Hidden password">
+                {masked}
+              </Text>
             )}
           </View>
           <View style={{ flexDirection: 'row', gap: space.sm, marginTop: space.md, flexWrap: 'wrap', alignItems: 'center' }}>
-            <Button title={revealed ? 'Hide' : 'Reveal'} kind="secondary" small onPress={() => setRevealed((r) => !r)} />
-            <CopyButton value={entry.value} label="Copy" autoClearMs={autoClear} small />
+            <Button
+              title={revealed ? 'Hide' : 'Reveal'}
+              kind="secondary"
+              small
+              onPress={() => setRevealed((r) => !r)}
+              accessibilityLabel={revealed ? 'Hide password' : 'Reveal password'}
+            />
+            {isMultiline ? (
+              <>
+                {hasPasswordLine ? (
+                  <CopyButton value={firstLine} label="Copy password" autoClearMs={autoClear} small />
+                ) : null}
+                <CopyButton value={entry.value} label="Copy all" kind="secondary" autoClearMs={autoClear} small />
+              </>
+            ) : (
+              <CopyButton value={entry.value} label="Copy" autoClearMs={autoClear} small />
+            )}
           </View>
           {app.settings.autoClearClipboard ? (
             <Text style={{ ...typography.subtitle, marginTop: space.sm, fontSize: 12 }}>

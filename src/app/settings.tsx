@@ -1,10 +1,12 @@
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, AppState, Platform, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Alert, AppState, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { useApp } from '../state/AppContext';
+import { isPqIdentity } from '../lib/age';
 import { isAutofillServiceEnabled, openAutofillSettings } from '../lib/autofillBridge';
 import { deviceKeySelfTest, type SelfTestResult } from '../lib/selftest';
-import { Badge, Button, Card, CopyButton, Field, Header, Mono, Note, Screen } from '../ui/kit';
+import { clearCachedVault, DEFAULT_SETTINGS } from '../lib/storage';
+import { Badge, Button, Card, clearCopiedSecret, CLIPBOARD_CLEAR_MS, CopyButton, Field, Header, Mono, Note, Screen } from '../ui/kit';
 import { colors, space, type as typography } from '../ui/theme';
 
 export default function SettingsScreen() {
@@ -27,6 +29,9 @@ export default function SettingsScreen() {
   const [note, setNote] = useState<string | null>(null);
   const [autofillEnabled, setAutofillEnabled] = useState<boolean | null>(null);
   const [autofillError, setAutofillError] = useState<string | null>(null);
+  const [checkSaveResult, setCheckSaveResult] = useState(0);
+  const handledSaveResultRef = useRef(0);
+  const pendingConfigChangeRef = useRef(false);
 
   const refreshAutofillStatus = useCallback(() => {
     if (Platform.OS !== 'android') return;
@@ -40,12 +45,41 @@ export default function SettingsScreen() {
   );
 
   useEffect(() => {
-    if (Platform.OS !== 'android') return;
+    if (app.locked) {
+      setShowToken(false);
+      setShowIdentity(false);
+      void clearCopiedSecret();
+    }
+  }, [app.locked]);
+
+  useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') refreshAutofillStatus();
+      if (state === 'active') {
+        if (Platform.OS === 'android') refreshAutofillStatus();
+      } else {
+        setShowToken(false);
+        setShowIdentity(false);
+      }
     });
     return () => sub.remove();
   }, [refreshAutofillStatus]);
+
+  useEffect(() => {
+    if (checkSaveResult === 0 || checkSaveResult === handledSaveResultRef.current || app.syncing) return;
+    handledSaveResultRef.current = checkSaveResult;
+    const configChanged = pendingConfigChangeRef.current;
+    pendingConfigChangeRef.current = false;
+    if (app.syncError) {
+      if (configChanged) {
+        clearCachedVault();
+        setNote('Settings saved, but sync failed. Previous cached vault cleared.');
+      } else {
+        setNote('Settings saved, but sync failed.');
+      }
+    } else {
+      setNote('Saved.');
+    }
+  }, [checkSaveResult, app.syncing, app.syncError]);
 
   const handleOpenAutofillSettings = async () => {
     setAutofillError(null);
@@ -68,11 +102,26 @@ export default function SettingsScreen() {
   }, [app.token]);
 
   const saveSync = async () => {
+    if (app.syncing) {
+      setNote('Sync already in progress — wait for it to finish and try again.');
+      return;
+    }
+    const nextSync = { owner: owner.trim(), repo: repo.trim(), branch: branch.trim(), path: path.trim() };
+    const configChanged =
+      nextSync.owner !== app.settings.sync.owner ||
+      nextSync.repo !== app.settings.sync.repo ||
+      nextSync.branch !== app.settings.sync.branch ||
+      nextSync.path !== app.settings.sync.path;
     setNote('Saved — syncing…');
-    await app.updateSyncConfig({ owner: owner.trim(), repo: repo.trim(), branch: branch.trim(), path: path.trim() });
+    await app.updateSyncConfig(nextSync);
     await app.updateToken(tokenInput.trim());
+    if (!app.identity) {
+      setNote('Saved. Set up a device key to sync.');
+      return;
+    }
+    pendingConfigChangeRef.current = configChanged;
     await app.refresh();
-    setNote('Saved.');
+    setCheckSaveResult((n) => n + 1);
   };
 
   const confirmMigratePq = () => {
@@ -103,7 +152,7 @@ export default function SettingsScreen() {
     );
   };
 
-  const doReplaceKey = async () => {
+  const executeReplaceKey = async () => {
     setMigrateBusy(true);
     setMigrateNote(null);
     setSelfTest(null);
@@ -119,6 +168,22 @@ export default function SettingsScreen() {
     }
   };
 
+  const doReplaceKey = () => {
+    const trimmed = importInput.trim();
+    if (app.isPostQuantum && trimmed.toUpperCase().startsWith('AGE-SECRET-KEY-1') && !isPqIdentity(trimmed)) {
+      Alert.alert(
+        'Downgrade to classical key?',
+        'This device currently uses a post-quantum hybrid (ML-KEM-768 + X25519) key. Importing a classical X25519 (AGE-SECRET-KEY-1…) key removes post-quantum protection until you upgrade again. Your current PQ key will be kept as a temporary fallback until next sync.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Downgrade key', style: 'destructive', onPress: () => void executeReplaceKey() },
+        ],
+      );
+      return;
+    }
+    void executeReplaceKey();
+  };
+
   const confirmReset = () => {
     Alert.alert(
       'Reset this app?',
@@ -129,7 +194,7 @@ export default function SettingsScreen() {
           text: 'Reset',
           style: 'destructive',
           onPress: () => {
-            void app.wipe().then(() => router.replace('/'));
+            void Promise.all([clearCopiedSecret(), app.wipe()]).then(() => router.replace('/'));
           },
         },
       ],
@@ -149,10 +214,13 @@ export default function SettingsScreen() {
     }
   };
 
+  const autoClear = app.settings.autoClearClipboard ? CLIPBOARD_CLEAR_MS : undefined;
+
   return (
     <Screen>
       <Header title="Settings" onBack={() => router.back()} />
-      <ScrollView contentContainerStyle={{ padding: space.lg, paddingTop: 0 }}>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <ScrollView contentContainerStyle={{ padding: space.lg, paddingTop: 0 }} keyboardShouldPersistTaps="handled">
         <Card>
           <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>Sync source</Text>
           <Note>
@@ -162,7 +230,7 @@ export default function SettingsScreen() {
           <View style={{ marginTop: space.md }}>
             <Field label="owner" value={owner} onChangeText={setOwner} placeholder="codebam" />
             <Field label="repo" value={repo} onChangeText={setRepo} placeholder="nixos" />
-            <Field label="branch" value={branch} onChangeText={setBranch} placeholder="main" />
+            <Field label="branch" value={branch} onChangeText={setBranch} placeholder={DEFAULT_SETTINGS.sync.branch} />
             <Field label="path" value={path} onChangeText={setPath} placeholder="secrets/passwords.enc.yaml" />
             <Field
               label="github token (fine-grained PAT, Contents: Read)"
@@ -195,6 +263,7 @@ export default function SettingsScreen() {
               onValueChange={(v) => void app.updateSettings({ lockEnabled: v })}
               trackColor={{ false: colors.border, true: colors.accentSoft }}
               thumbColor={app.settings.lockEnabled ? colors.accent : colors.faint}
+              accessibilityLabel="Require unlock"
             />
           </View>
           <View style={[styles.switchRow, { borderTopWidth: 1, borderTopColor: colors.border, marginTop: space.md, paddingTop: space.md }]}>
@@ -207,6 +276,7 @@ export default function SettingsScreen() {
               onValueChange={(v) => void app.updateSettings({ autoClearClipboard: v })}
               trackColor={{ false: colors.border, true: colors.accentSoft }}
               thumbColor={app.settings.autoClearClipboard ? colors.accent : colors.faint}
+              accessibilityLabel="Auto-clear clipboard"
             />
           </View>
         </Card>
@@ -336,7 +406,7 @@ export default function SettingsScreen() {
               <View style={[styles.monoBox, { marginTop: space.sm, borderColor: colors.danger }]}>
                 <Mono numberOfLines={4}>{app.identity}</Mono>
               </View>
-              <CopyButton value={app.identity} label="Copy private key" kind="danger" small style={{ marginTop: space.sm }} />
+              <CopyButton value={app.identity} label="Copy private key" kind="danger" autoClearMs={autoClear} small style={{ marginTop: space.sm }} />
             </View>
           ) : null}
           {app.identity ? (
@@ -374,12 +444,17 @@ export default function SettingsScreen() {
         <Card>
           <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>About</Text>
           <Note>
-            sops-pass mobile — decrypts a sops (age + AES-256-GCM) YAML password store entirely on-device using hybrid
-            post-quantum ML-KEM-768 + X25519 keys. The private key is generated here and kept in Android Keystore-backed
-            secure storage. No plaintext ever leaves the device.
+            sops-pass mobile — decrypts a sops (age + AES-256-GCM) YAML password store entirely on-device{' '}
+            {app.identity
+              ? app.isPostQuantum
+                ? 'using your hybrid post-quantum ML-KEM-768 + X25519 key.'
+                : 'using your classical X25519 key (post-quantum upgrade available above).'
+              : 'using hybrid post-quantum ML-KEM-768 + X25519 keys (classical X25519 also supported).'}
+            {' '}The private key is kept in Android Keystore-backed secure storage. No plaintext ever leaves the device.
           </Note>
         </Card>
-      </ScrollView>
+        </ScrollView>
+      </KeyboardAvoidingView>
     </Screen>
   );
 }

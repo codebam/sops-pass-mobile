@@ -1,6 +1,6 @@
 import { Redirect, useRouter } from 'expo-router';
 import React, { useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useApp } from '../state/AppContext';
 import { Button, Card, CopyButton, Field, Header, Mono, Note, Screen } from '../ui/kit';
 import { colors, space, type as typography } from '../ui/theme';
@@ -8,30 +8,31 @@ import { colors, space, type as typography } from '../ui/theme';
 export default function SetupScreen() {
   const app = useApp();
   const router = useRouter();
-  const [generated, setGenerated] = useState<{ recipient: string; identity: string } | null>(null);
+  const [generatedRecipient, setGeneratedRecipient] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importValue, setImportValue] = useState('');
   const [showImport, setShowImport] = useState(false);
+  const onBack = router.canGoBack() ? () => router.back() : undefined;
 
   if (!app.ready) {
     return (
       <Screen>
-        <Header title="Set up" onBack={() => router.back()} />
+        <Header title="Set up" onBack={onBack} />
         <View style={{ padding: space.lg }}>
           <Text style={typography.subtitle}>Loading…</Text>
         </View>
       </Screen>
     );
   }
-  if (app.identity && !generated) return <Redirect href="/" />;
+  if (app.identity && !generatedRecipient) return <Redirect href="/" />;
 
   const doGenerate = async () => {
     setBusy(true);
     setError(null);
     try {
       const kp = await app.generateKey();
-      setGenerated(kp);
+      setGeneratedRecipient(kp.recipient);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -52,12 +53,13 @@ export default function SetupScreen() {
     }
   };
 
-  const recipient = generated?.recipient ?? app.recipient;
+  const recipient = generatedRecipient ?? app.recipient;
 
   return (
     <Screen>
-      <Header title="Set up this device" subtitle="age key → sops recipient" onBack={() => router.back()} />
-      <ScrollView contentContainerStyle={{ padding: space.lg, paddingTop: 0 }}>
+      <Header title="Set up this device" subtitle="age key → sops recipient" onBack={onBack} />
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <ScrollView contentContainerStyle={{ padding: space.lg, paddingTop: 0 }} keyboardShouldPersistTaps="handled">
         <Card>
           <Text style={{ ...typography.body, fontWeight: '600', marginBottom: space.sm }}>On-device key</Text>
           <Note>
@@ -131,7 +133,8 @@ export default function SetupScreen() {
             <Note tone="danger">{error}</Note>
           </Card>
         ) : null}
-      </ScrollView>
+        </ScrollView>
+      </KeyboardAvoidingView>
     </Screen>
   );
 }
