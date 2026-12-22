@@ -21,6 +21,12 @@ const CLASSICAL_IDENTITY = bech32.encodeFromBytes('AGE-SECRET-KEY-', CLASSICAL_B
 const PQ_IDENTITY = bech32
   .encode('AGE-SECRET-KEY-PQ-', bech32.toWords(PQ_BYTES), BECH32_PQ_LIMIT)
   .toUpperCase();
+const CLASSICAL_RECIPIENT = bech32.encodeFromBytes('age', CLASSICAL_BYTES);
+const PQ_RECIPIENT = bech32.encode(
+  'age1pq',
+  bech32.toWords(Uint8Array.from({ length: 1216 }, (_, index) => index & 0xff)),
+  BECH32_PQ_LIMIT,
+);
 
 function readIdentity(path: string): string {
   const txt = readFileSync(path, 'utf8');
@@ -119,6 +125,64 @@ describe('on-device age keys', () => {
   it('rejects a recipient used as an identity', async () => {
     const kp = await generateAgeKeyPair();
     await expect(recipientForIdentity(kp.recipient)).rejects.toThrow();
+  });
+});
+
+describe('looksLikeAge* exact emitted shapes', () => {
+  it('accepts the exact emitted classical and PQ forms', () => {
+    expect(CLASSICAL_IDENTITY).toHaveLength(74);
+    expect(PQ_IDENTITY).toHaveLength(77);
+    expect(CLASSICAL_RECIPIENT).toHaveLength(62);
+    expect(PQ_RECIPIENT).toHaveLength(1959);
+    expect(looksLikeAgeIdentity(CLASSICAL_IDENTITY)).toBe(true);
+    expect(looksLikeAgeIdentity(PQ_IDENTITY)).toBe(true);
+    expect(looksLikeAgeRecipient(CLASSICAL_RECIPIENT)).toBe(true);
+    expect(looksLikeAgeRecipient(PQ_RECIPIENT)).toBe(true);
+    expect(looksLikeAgeIdentity(` \t${PQ_IDENTITY}\r\n`)).toBe(true);
+    expect(looksLikeAgeRecipient(` ${CLASSICAL_RECIPIENT} `)).toBe(true);
+  });
+
+  it('rejects wrong data lengths, including the old loose range boundaries', () => {
+    for (const identity of [CLASSICAL_IDENTITY, PQ_IDENTITY]) {
+      expect(looksLikeAgeIdentity(identity.slice(0, -1))).toBe(false);
+      expect(looksLikeAgeIdentity(identity + 'Q')).toBe(false);
+    }
+    for (const len of [50, 57, 59, 64]) {
+      expect(looksLikeAgeIdentity('AGE-SECRET-KEY-1' + 'Q'.repeat(len))).toBe(false);
+      expect(looksLikeAgeIdentity('AGE-SECRET-KEY-PQ-1' + 'Q'.repeat(len))).toBe(false);
+    }
+    expect(looksLikeAgeRecipient(CLASSICAL_RECIPIENT.slice(0, -1))).toBe(false);
+    expect(looksLikeAgeRecipient(CLASSICAL_RECIPIENT + 'q')).toBe(false);
+    expect(looksLikeAgeRecipient(PQ_RECIPIENT.slice(0, -1))).toBe(false);
+    expect(looksLikeAgeRecipient(PQ_RECIPIENT + 'q')).toBe(false);
+    for (const len of [50, 57, 59, 64]) {
+      expect(looksLikeAgeRecipient('age1' + 'q'.repeat(len))).toBe(false);
+    }
+    for (const len of [1900, 1951, 1953, 2050]) {
+      expect(looksLikeAgeRecipient('age1pq1' + 'q'.repeat(len))).toBe(false);
+    }
+  });
+
+  it('rejects characters outside the emitted bech32 charset (1, b, i, o)', () => {
+    for (const excluded of ['1', 'b', 'i', 'o', 'B', 'I', 'O']) {
+      expect(looksLikeAgeIdentity('AGE-SECRET-KEY-1' + 'Q'.repeat(57) + excluded)).toBe(false);
+      expect(looksLikeAgeIdentity('AGE-SECRET-KEY-PQ-1' + 'Q'.repeat(57) + excluded)).toBe(false);
+      expect(looksLikeAgeRecipient('age1' + 'q'.repeat(57) + excluded)).toBe(false);
+      expect(looksLikeAgeRecipient('age1pq1' + 'q'.repeat(1951) + excluded)).toBe(false);
+    }
+    // Identities are emitted uppercase; recipients lowercase.
+    expect(looksLikeAgeIdentity('AGE-SECRET-KEY-1' + 'q'.repeat(58))).toBe(false);
+    expect(looksLikeAgeRecipient('age1' + 'Q'.repeat(58))).toBe(false);
+  });
+
+  it('rejects PQ/classical confusion between prefixes and payload lengths', () => {
+    // PQ payload (1952 chars) under classical `age1` prefix and vice versa.
+    expect(looksLikeAgeRecipient('age1' + PQ_RECIPIENT.slice(7))).toBe(false);
+    expect(looksLikeAgeRecipient('age1pq1' + CLASSICAL_RECIPIENT.slice(4))).toBe(false);
+    // Wrong prefix spelling cannot borrow the other family's shape.
+    expect(looksLikeAgeRecipient('age1pq' + CLASSICAL_RECIPIENT.slice(4))).toBe(false);
+    expect(looksLikeAgeIdentity('AGE-SECRET-KEY-QP-1' + 'Q'.repeat(58))).toBe(false);
+    expect(looksLikeAgeIdentity('AGE-SECRET-KEY-PQ-' + 'Q'.repeat(58))).toBe(false);
   });
 });
 

@@ -177,12 +177,27 @@ export async function recipientForIdentity(identity: string): Promise<string> {
   }
 }
 
+// Bech32 data charset (excludes 1, b, i, o) and the exact encoded data lengths
+// emitted by this module:
+//   - 32-byte seed / X25519 public key -> ceil(256/5) = 52 words + 6 checksum = 58
+//   - 1216-byte ML-KEM-768 + X25519 public key -> ceil(9728/5) = 1946 words + 6 checksum = 1952
+const BECH32_CHARSET_LOWER = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const BECH32_CHARSET_UPPER = 'QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L';
+const BECH32_32B_DATA_LENGTH = 58;
+const BECH32_1216B_DATA_LENGTH = 1952;
+const AGE_IDENTITY_RE = new RegExp(
+  `^\\s*AGE-SECRET-KEY-(?:PQ-)?1[${BECH32_CHARSET_UPPER}]{${BECH32_32B_DATA_LENGTH}}\\s*$`,
+);
+const AGE_RECIPIENT_RE = new RegExp(
+  `^\\s*(?:age1pq1[${BECH32_CHARSET_LOWER}]{${BECH32_1216B_DATA_LENGTH}}|age1[${BECH32_CHARSET_LOWER}]{${BECH32_32B_DATA_LENGTH}})\\s*$`,
+);
+
 export function looksLikeAgeIdentity(s: string): boolean {
-  return /^\s*AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{50,64}\s*$/.test(s);
+  return AGE_IDENTITY_RE.test(s);
 }
 
 export function looksLikeAgeRecipient(s: string): boolean {
-  return /^\s*(?:age1pq1[0-9a-z]{1900,2050}|age1[0-9a-z]{50,64})\s*$/.test(s);
+  return AGE_RECIPIENT_RE.test(s);
 }
 
 export interface PreparedAgeIdentity {
