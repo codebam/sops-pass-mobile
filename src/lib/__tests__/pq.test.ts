@@ -27,6 +27,27 @@ describe('post-quantum age (ML-KEM-768 + X25519)', () => {
     expect(await recipientForIdentity(kp.identity)).toBe(kp.recipient);
   });
 
+  it('validators distinguish emitted PQ and classical shapes and reject swapped payload lengths', async () => {
+    const pq = await generateAgeKeyPair();
+    const classical = await generateClassicalAgeKeyPair();
+    expect(pq.identity).toHaveLength(77);
+    expect(pq.recipient).toHaveLength(1959);
+    expect(classical.identity).toHaveLength(74);
+    expect(classical.recipient).toHaveLength(62);
+    expect(looksLikeAgeIdentity(pq.identity)).toBe(true);
+    expect(looksLikeAgeIdentity(classical.identity)).toBe(true);
+    expect(looksLikeAgeRecipient(pq.recipient)).toBe(true);
+    expect(looksLikeAgeRecipient(classical.recipient)).toBe(true);
+    // A PQ recipient payload cannot pass as classical and vice versa.
+    expect(looksLikeAgeRecipient('age1' + pq.recipient.slice(7))).toBe(false);
+    expect(looksLikeAgeRecipient('age1pq1' + classical.recipient.slice(4))).toBe(false);
+    // Wrong length on either family is rejected.
+    expect(looksLikeAgeIdentity(pq.identity.slice(0, -1))).toBe(false);
+    expect(looksLikeAgeIdentity(classical.identity + 'Q')).toBe(false);
+    expect(looksLikeAgeRecipient(pq.recipient + 'q')).toBe(false);
+    expect(looksLikeAgeRecipient(classical.recipient.slice(0, -1))).toBe(false);
+  });
+
   it('derives the exact same age1pq1 recipient as age-keygen -pq', async () => {
     const out = execFileSync('age-keygen', ['-pq'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     const pub = out.match(/age1pq1[a-z0-9]+/)?.[0];
